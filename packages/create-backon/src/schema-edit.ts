@@ -1,16 +1,27 @@
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { Node, SyntaxKind, type SourceFile } from "ts-morph";
+import { Node, SyntaxKind, type ObjectLiteralExpression, type SourceFile } from "ts-morph";
 import { dim } from "./colors";
 import { detectDbStatus } from "./db-status";
 import { detectProject } from "./detect";
 import { editSource, appendStatements } from "./ast-edit";
-import { renderBlankSchema, renderTableBlock, requiredBuilders, tableIdentifier, type TableSpec } from "./templates/schema";
+import {
+  columnIdentifier,
+  renderBlankSchema,
+  renderColumnExpression,
+  renderTableBlock,
+  requiredBuilders,
+  tableIdentifier,
+  type ColumnSpec,
+  type TableSpec,
+} from "./templates/schema";
 
 const PG_CORE_MODULE = "drizzle-orm/pg-core";
 
 export interface ParsedColumn {
   key: string;
+  /** Pg builder name, e.g. "text", "integer", "jsonb". */
+  type?: string;
   /** Referenced table's JS identifier, when this column is a `.references(() => X.id)` foreign key. */
   references?: string;
 }
@@ -18,18 +29,13 @@ export interface ParsedColumn {
 export interface ParsedTable {
   identifier: string;
   sqlName: string;
+  isJunction?: boolean;
   columns: ParsedColumn[];
 }
 
 /**
  * Reads every `export const <id> = pgTable("<name>", {...})` out of a real
- * schema.ts — used for the duplicate-name check in addTable(), the
- * dangling-reference check in removeTable(), and server-config's "which
- * table are you removing" / "reference another table?" prompts. Walks the
- * real AST (a throwaway in-memory ts-morph Project, same approach
- * ast-edit.ts's helpers use) rather than regexing the file, so a
- * hand-reformatted schema.ts (reordered columns, different quote style)
- * doesn't throw this off.
+ * schema.ts via ts-morph AST traversal.
  */
 export function parseSchemaTables(contents: string): ParsedTable[] {
   const { sourceFile } = editSourceForReading(contents);
@@ -44,21 +50,42 @@ export function parseSchemaTables(contents: string): ParsedTable[] {
     const callee = init.getExpression();
     if (!Node.isIdentifier(callee) || callee.getText() !== "pgTable") continue;
 
-    const [sqlNameArg, columnsArg] = init.getArguments();
+    const [sqlNameArg, columnsArg, extraArg] = init.getArguments();
     const sqlName = sqlNameArg && Node.isStringLiteral(sqlNameArg) ? sqlNameArg.getLiteralValue() : "";
+    const isJunction = Boolean(extraArg && extraArg.getText().includes("primaryKey"));
 
     const columns: ParsedColumn[] = [];
     if (columnsArg && Node.isObjectLiteralExpression(columnsArg)) {
       for (const prop of columnsArg.getProperties()) {
         if (!Node.isPropertyAssignment(prop)) continue;
-        columns.push({ key: prop.getName(), references: findReferencedTable(prop) });
+        columns.push({
+          key: prop.getName(),
+          type: findColumnBuilderType(prop),
+          references: findReferencedTable(prop),
+        });
       }
     }
 
-    tables.push({ identifier: decl.getName(), sqlName, columns });
+    tables.push({ identifier: decl.getName(), sqlName, isJunction, columns });
   }
 
   return tables;
+}
+
+function findColumnBuilderType(propAssignment: Node): string | undefined {
+  const init = Node.isPropertyAssignment(propAssignment) ? propAssignment.getInitializer() : undefined;
+  if (!init) return undefined;
+  let deepest: Node = init;
+  while (Node.isCallExpression(deepest)) {
+    const expr = deepest.getExpression();
+    if (Node.isIdentifier(expr)) return expr.getText();
+    if (Node.isPropertyAccessExpression(expr)) {
+      deepest = expr.getExpression();
+    } else {
+      break;
+    }
+  }
+  return undefined;
 }
 
 function findReferencedTable(propAssignment: Node): string | undefined {
@@ -77,8 +104,6 @@ function findReferencedTable(propAssignment: Node): string | undefined {
   return undefined;
 }
 
-// A read-only pass doesn't need editSource()'s write-back plumbing, just
-// the same throwaway in-memory Project + parse step it uses internally.
 function editSourceForReading(contents: string): { sourceFile: SourceFile } {
   let sourceFile!: SourceFile;
   editSource("schema.ts", contents, (_project, sf) => {
@@ -87,7 +112,7 @@ function editSourceForReading(contents: string): { sourceFile: SourceFile } {
   return { sourceFile };
 }
 
-/** Adds every builder in `builders` to the shared `drizzle-orm/pg-core` import, merging into the existing declaration instead of creating a second one — unlike ast-edit.ts's ensureImports(), which is line-for-line/per-method by design (see its own doc comment), this one grows a single declaration's named-import set across repeated addTable() calls. */
+/** Merges builders into the shared `drizzle-orm/pg-core` import declaration. */
 function ensurePgCoreImport(sourceFile: SourceFile, builders: Set<string>): void {
   const wanted = [...builders].sort();
   const existing = sourceFile.getImportDeclaration((d) => d.getModuleSpecifierValue() === PG_CORE_MODULE);
@@ -100,7 +125,7 @@ function ensurePgCoreImport(sourceFile: SourceFile, builders: Set<string>): void
   if (missing.length > 0) existing.addNamedImports(missing);
 }
 
-/** The undo side of ensurePgCoreImport() — after a table's removed, prunes any pg-core builder no longer referenced by a surviving pgTable() call anywhere in the file, and drops the whole import if nothing's left. */
+/** Prunes unused `drizzle-orm/pg-core` builders after table removal. */
 function prunePgCoreImport(sourceFile: SourceFile): void {
   const decl = sourceFile.getImportDeclaration((d) => d.getModuleSpecifierValue() === PG_CORE_MODULE);
   if (!decl) return;
@@ -115,6 +140,21 @@ function prunePgCoreImport(sourceFile: SourceFile): void {
     if (!used.has(named.getName())) named.remove();
   }
   if (decl.getNamedImports().length === 0) decl.remove();
+}
+
+function findTableColumnsObject(sourceFile: SourceFile, identifier: string): ObjectLiteralExpression | undefined {
+  for (const stmt of sourceFile.getVariableStatements()) {
+    if (!stmt.isExported()) continue;
+    const decl = stmt.getDeclarations()[0];
+    if (!decl || decl.getName() !== identifier) continue;
+    const init = decl.getInitializer();
+    if (!init || !Node.isCallExpression(init)) continue;
+    const callee = init.getExpression();
+    if (!Node.isIdentifier(callee) || callee.getText() !== "pgTable") continue;
+    const columnsArg = init.getArguments()[1];
+    if (columnsArg && Node.isObjectLiteralExpression(columnsArg)) return columnsArg;
+  }
+  return undefined;
 }
 
 function removeTableStatement(sourceFile: SourceFile, identifier: string): boolean {
@@ -158,14 +198,7 @@ export interface AddTableResult {
   filePath: string;
 }
 
-/**
- * Appends one real `pgTable(...)` export to schema.ts — merges into the
- * shared drizzle-orm/pg-core import rather than duplicating it (see
- * ensurePgCoreImport()), and only ever edits schema.ts on disk. Never runs
- * drizzle-kit, never touches the actual database — generate/migrate/push
- * stay separate, explicit commands, same reasoning db-status.ts's own doc
- * comment gives for why it never makes a live connection either.
- */
+/** Appends one `pgTable(...)` export to `schema.ts`. */
 export async function addTable(spec: TableSpec, cwd: string = process.cwd()): Promise<AddTableResult> {
   await requireNeonOrPostgres(cwd);
   const { root, ext } = await detectProject(cwd);
@@ -193,32 +226,81 @@ export async function addTable(spec: TableSpec, cwd: string = process.cwd()): Pr
   return { root, identifier, filePath: path };
 }
 
+export interface AddColumnResult {
+  root: string;
+  table: string;
+  columnKey: string;
+  filePath: string;
+}
+
+/**
+ * Adds a column to an existing `pgTable(...)` export in `schema.ts`, merging
+ * its builder into the shared `drizzle-orm/pg-core` import.
+ */
+export async function addColumn(
+  table: string,
+  col: ColumnSpec,
+  cwd: string = process.cwd()
+): Promise<AddColumnResult> {
+  await requireNeonOrPostgres(cwd);
+  const { root, ext } = await detectProject(cwd);
+  const { path, contents } = await readSchemaFile(root, ext);
+
+  const tableId = tableIdentifier(table);
+  const existingTables = parseSchemaTables(contents);
+  const target = existingTables.find((t) => t.identifier === tableId || t.identifier === table);
+  if (!target) {
+    throw new Error(`No table "${table}" found in ${path}.`);
+  }
+
+  const columnKey = columnIdentifier(col.name);
+  if (target.columns.some((c) => c.key === columnKey)) {
+    throw new Error(`Column "${columnKey}" already exists on table "${target.identifier}".`);
+  }
+  if (col.references && !existingTables.some((t) => t.identifier === col.references)) {
+    throw new Error(`Column "${col.name}" references unknown table "${col.references}".`);
+  }
+
+  const builder = col.references ? "integer" : col.type;
+  const initializer = renderColumnExpression(col);
+
+  const updated = editSource(path, contents, (_project, sourceFile) => {
+    ensurePgCoreImport(sourceFile, new Set([builder]));
+    const columnsObj = findTableColumnsObject(sourceFile, target.identifier);
+    if (!columnsObj) {
+      throw new Error(`Could not locate columns object for table "${target.identifier}".`);
+    }
+    columnsObj.addPropertyAssignment({ name: columnKey, initializer });
+  });
+
+  await writeFile(path, updated);
+  return { root, table: target.identifier, columnKey, filePath: path };
+}
+
 export interface RemoveTableResult {
   root: string;
   identifier: string;
   filePath: string;
 }
 
-/** server-config/project's "Database tables" note — same spirit as route-methods.ts's formatEndpointsDashboard(). */
+/** server-config/project's "Database tables" summary note. */
 export function formatTablesDashboard(tables: ParsedTable[]): string {
   if (tables.length === 0) return dim("No tables yet.");
   return tables
     .map((t) => {
-      if (t.columns.length === 0) return `${t.identifier} (${t.sqlName})\n  ${dim("(no columns)")}`;
-      const lines = t.columns.map((c) => `  ${c.key}${c.references ? dim(` → references ${c.references}.id`) : ""}`);
-      return `${t.identifier} (${t.sqlName})\n${lines.join("\n")}`;
+      const badge = t.isJunction ? dim(" [junction]") : "";
+      if (t.columns.length === 0) return `${t.identifier} (${t.sqlName})${badge}\n  ${dim("(no columns)")}`;
+      const lines = t.columns.map((c) => {
+        const typeLabel = c.type ? dim(` : ${c.type}`) : "";
+        const refLabel = c.references ? dim(` → references ${c.references}.id`) : "";
+        return `  ${c.key}${typeLabel}${refLabel}`;
+      });
+      return `${t.identifier} (${t.sqlName})${badge}\n${lines.join("\n")}`;
     })
     .join("\n\n");
 }
 
-/**
- * The undo for addTable(): removes one table's `pgTable(...)` export and
- * prunes any pg-core builder import nothing else still uses. Refuses to
- * remove a table another table's column still `.references()` — leaving
- * that in place would compile to a runtime `ReferenceError` the moment
- * drizzle tries to resolve it, so this is caught here instead of at
- * `drizzle-kit generate` time.
- */
+/** Removes one `pgTable(...)` export and prunes unused pg-core imports. */
 export async function removeTable(identifier: string, cwd: string = process.cwd()): Promise<RemoveTableResult> {
   await requireNeonOrPostgres(cwd);
   const { root, ext } = await detectProject(cwd);

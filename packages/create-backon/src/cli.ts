@@ -7,6 +7,7 @@
 // first line. Local dev (`bun run src/cli.ts`, the "start" script) doesn't
 // need a shebang either; `bun run` executes the given file directly, it
 // doesn't rely on the OS reading a shebang the way `./cli.ts` would.
+import { spawnSync } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import * as p from "@clack/prompts";
@@ -29,26 +30,36 @@ import {
   type EndpointSummary,
 } from "./route-methods";
 import { HTTP_VERBS, paramNamesFromPath, pascalCase, type HttpVerb, type MethodSpec } from "./templates/route";
-import { addTable, removeTable, parseSchemaTables, formatTablesDashboard, type ParsedTable } from "./schema-edit";
-import { COLUMN_TYPES, columnIdentifier, tableIdentifier, type ColumnSpec, type ColumnType, type TableSpec } from "./templates/schema";
+import {
+  addColumn,
+  addTable,
+  removeTable,
+  parseSchemaTables,
+  formatTablesDashboard,
+  type ParsedTable,
+} from "./schema-edit";
+import {
+  buildJunctionTableSpec,
+  COLUMN_TYPES,
+  columnIdentifier,
+  ON_DELETE_ACTIONS,
+  tableIdentifier,
+  type ColumnSpec,
+  type ColumnType,
+  type OnDeleteAction,
+  type TableSpec,
+} from "./templates/schema";
+import { runServerConfigTui } from "./tui";
 
 const ADD_ROUTE_SUBCOMMANDS = new Set(["add-route", "route"]);
 const REMOVE_ROUTE_SUBCOMMANDS = new Set(["remove-route", "rm-route"]);
 const LIST_ROUTES_SUBCOMMANDS = new Set(["list-routes", "routes"]);
 const DOCTOR_SUBCOMMANDS = new Set(["doctor"]);
 const ADD_METHOD_SUBCOMMANDS = new Set(["add-method", "method"]);
-// project: a read-only overview (db status, endpoints, methods, doctor
-// summary) — nothing here writes to disk. server-config: the interactive
-// wrapper around add-route/remove-route/add-method/remove-method (plus
-// modify, which neither standalone command offers) for managing endpoints
-// without remembering individual subcommand names. Deliberately two
-// separate commands rather than one combined dashboard — "just show me
-// what's here" and "let me start changing things" are different intents,
-// and collapsing them risks an accidental edit from someone who only
-// wanted to look.
 const PROJECT_SUBCOMMANDS = new Set(["project"]);
 const SERVER_CONFIG_SUBCOMMANDS = new Set(["server-config"]);
 const ADD_TABLE_SUBCOMMANDS = new Set(["add-table", "table"]);
+const ADD_COLUMN_SUBCOMMANDS = new Set(["add-column", "column"]);
 const REMOVE_TABLE_SUBCOMMANDS = new Set(["remove-table", "rm-table"]);
 
 async function promptForRouteName(introText: string): Promise<string> {
@@ -196,9 +207,10 @@ async function readSchemaTables(): Promise<ParsedTable[]> {
   }
 }
 
-/** Type-specific "does this column get a default?" question — returns a pre-rendered modifier fragment (see ColumnSpec.defaultExpr's doc comment), "" for none, or null if cancelled. */
+/** Type-specific default prompt — returns pre-rendered modifier fragment, "" for none, or null on cancel. */
 async function promptDefaultExpr(type: ColumnType): Promise<string | null> {
-  if (type === "timestamp") {
+  if (type === "serial") return "";
+  if (type === "timestamp" || type === "date") {
     const v = await p.confirm({ message: "Default to now()?", initialValue: false });
     if (p.isCancel(v)) return null;
     return v ? ".defaultNow()" : "";
@@ -221,14 +233,28 @@ async function promptDefaultExpr(type: ColumnType): Promise<string | null> {
     if (p.isCancel(v)) return null;
     return v === "none" ? "" : `.default(${v})`;
   }
-  // text / integer
+  if (type === "jsonb") {
+    const v = await p.select({
+      message: "Default JSON value",
+      options: [
+        { value: "none", label: "None" },
+        { value: "{}", label: "{} (empty object)" },
+        { value: "[]", label: "[] (empty array)" },
+      ],
+      initialValue: "none",
+    });
+    if (p.isCancel(v)) return null;
+    return v === "none" ? "" : `.default(${v})`;
+  }
+  // text / varchar / integer / numeric / real
+  const isNumber = type === "integer" || type === "real";
   const v = await p.text({
     message: "Default value (blank for none)",
-    placeholder: type === "integer" ? "e.g. 0" : "e.g. pending",
+    placeholder: isNumber ? "e.g. 0" : type === "numeric" ? "e.g. 0.00" : "e.g. pending",
   });
   if (p.isCancel(v)) return null;
   if (!v) return "";
-  if (type === "integer") {
+  if (isNumber) {
     const n = Number(v);
     if (Number.isNaN(n)) {
       p.log.warn(`"${v}" isn't a number — skipping the default.`);
@@ -239,8 +265,78 @@ async function promptDefaultExpr(type: ColumnType): Promise<string | null> {
   return `.default(${JSON.stringify(v)})`;
 }
 
+/** Collects a single column definition (used by both table creation and `add-column`). */
+async function promptSingleColumn(
+  name: string,
+  existingTables: ParsedTable[],
+  defaultRequired = true
+): Promise<ColumnSpec | null> {
+  let references: string | undefined;
+  let onDelete: OnDeleteAction | undefined;
+  if (existingTables.length > 0) {
+    const refChoice = await p.select({
+      message: `Does "${name}" reference another table's id?`,
+      options: [
+        { value: "__none__", label: "No" },
+        ...existingTables.map((t) => ({ value: t.identifier, label: t.identifier })),
+      ],
+      initialValue: "__none__",
+    });
+    if (p.isCancel(refChoice)) return null;
+    if (refChoice !== "__none__") {
+      references = refChoice;
+      const deleteChoice = await p.select({
+        message: "On referenced row delete",
+        options: [
+          { value: "__none__", label: "Default (no action)" },
+          ...ON_DELETE_ACTIONS.map((a) => ({ value: a, label: a })),
+        ],
+        initialValue: "cascade",
+      });
+      if (p.isCancel(deleteChoice)) return null;
+      if (deleteChoice !== "__none__") onDelete = deleteChoice as OnDeleteAction;
+    }
+  }
+
+  let type: ColumnType = "integer";
+  let varcharLength: number | undefined;
+  let defaultExpr = "";
+  if (!references) {
+    const typeChoice = await p.select({
+      message: "Column type",
+      options: COLUMN_TYPES.map((t) => ({ value: t, label: t })),
+    });
+    if (p.isCancel(typeChoice)) return null;
+    type = typeChoice;
+
+    if (type === "varchar") {
+      const lenInput = await p.text({
+        message: "Max varchar length",
+        initialValue: "255",
+        validate: (value) => {
+          const n = Number(value);
+          return !value || !Number.isInteger(n) || n <= 0 ? "Enter a positive integer." : undefined;
+        },
+      });
+      if (p.isCancel(lenInput)) return null;
+      varcharLength = Number(lenInput);
+    }
+
+    const expr = await promptDefaultExpr(type);
+    if (expr === null) return null;
+    defaultExpr = expr;
+  }
+
+  const notNull = await p.confirm({ message: "Required (NOT NULL)?", initialValue: defaultRequired });
+  if (p.isCancel(notNull)) return null;
+  const unique = await p.confirm({ message: "Unique?", initialValue: false });
+  if (p.isCancel(unique)) return null;
+
+  return { name, type, notNull, unique, defaultExpr, varcharLength, references, onDelete };
+}
+
 /** Full column-collection loop for one table — stops on a blank column name, propagates a cancel as `null`. */
-async function promptForColumns(existingTables: ParsedTable[]): Promise<ColumnSpec[] | null> {
+async function promptForColumns(existingTables: ParsedTable[], existingKeys: string[] = []): Promise<ColumnSpec[] | null> {
   const columns: ColumnSpec[] = [];
   p.log.step("Add columns one at a time. Leave the name blank to finish.");
   // eslint-disable-next-line no-constant-condition
@@ -253,51 +349,20 @@ async function promptForColumns(existingTables: ParsedTable[]): Promise<ColumnSp
     if (!nameProbe) break;
 
     const key = columnIdentifier(nameProbe);
-    if (columns.some((c) => columnIdentifier(c.name) === key)) {
+    if (existingKeys.includes(key) || columns.some((c) => columnIdentifier(c.name) === key)) {
       p.log.error(`"${key}" is already a column on this table.`);
       continue;
     }
 
-    let references: string | undefined;
-    if (existingTables.length > 0) {
-      const refChoice = await p.select({
-        message: `Does "${nameProbe}" reference another table's id?`,
-        options: [
-          { value: "__none__", label: "No" },
-          ...existingTables.map((t) => ({ value: t.identifier, label: t.identifier })),
-        ],
-        initialValue: "__none__",
-      });
-      if (p.isCancel(refChoice)) return null;
-      if (refChoice !== "__none__") references = refChoice;
-    }
-
-    let type: ColumnType = "integer";
-    let defaultExpr = "";
-    if (!references) {
-      const typeChoice = await p.select({
-        message: "Column type",
-        options: COLUMN_TYPES.map((t) => ({ value: t, label: t })),
-      });
-      if (p.isCancel(typeChoice)) return null;
-      type = typeChoice;
-      const expr = await promptDefaultExpr(type);
-      if (expr === null) return null;
-      defaultExpr = expr;
-    }
-
-    const notNull = await p.confirm({ message: "Required (NOT NULL)?", initialValue: true });
-    if (p.isCancel(notNull)) return null;
-    const unique = await p.confirm({ message: "Unique?", initialValue: false });
-    if (p.isCancel(unique)) return null;
-
-    columns.push({ name: nameProbe, type, notNull, unique, defaultExpr, references });
+    const spec = await promptSingleColumn(nameProbe, existingTables);
+    if (spec === null) return null;
+    columns.push(spec);
   }
 
   return columns;
 }
 
-/** Full table-collection flow: name (unless `forcedName` came from a CLI arg), the id-column question, then promptForColumns(). Returns null on cancel. */
+/** Full table-collection flow: name, id primary key, timestamps preset, and columns. */
 async function collectTableSpec(existingTables: ParsedTable[], forcedName?: string): Promise<TableSpec | null> {
   let name = forcedName;
   if (name) {
@@ -328,23 +393,100 @@ async function collectTableSpec(existingTables: ParsedTable[], forcedName?: stri
   });
   if (p.isCancel(includeId)) return null;
 
-  const columns = await promptForColumns(existingTables);
+  const includeTimestamps = await p.confirm({
+    message: "Add createdAt / updatedAt timestamp columns?",
+    initialValue: true,
+  });
+  if (p.isCancel(includeTimestamps)) return null;
+
+  const columns = await promptForColumns(existingTables, includeId ? ["id"] : []);
   if (columns === null) return null;
 
-  return { name, includeId, columns };
+  return { name, includeId, includeTimestamps, columns };
+}
+
+/** Interactive wizard for a many-to-many junction table pairing two existing tables. */
+async function collectJunctionTableSpec(existingTables: ParsedTable[]): Promise<TableSpec | null> {
+  if (existingTables.length < 2) {
+    p.log.warn("Need at least 2 existing tables to create a many-to-many junction table.");
+    return null;
+  }
+
+  const leftTable = await p.select({
+    message: "First table",
+    options: existingTables.map((t) => ({ value: t.identifier, label: t.identifier })),
+  });
+  if (p.isCancel(leftTable)) return null;
+
+  const rightTable = await p.select({
+    message: "Second table",
+    options: existingTables.map((t) => ({ value: t.identifier, label: t.identifier })),
+  });
+  if (p.isCancel(rightTable)) return null;
+
+  const defaultName = `${leftTable}_${rightTable}`;
+  const name = await p.text({
+    message: "Junction table name",
+    initialValue: defaultName,
+    validate: (value) => {
+      if (!value) return "Required.";
+      if (existingTables.some((t) => t.identifier === tableIdentifier(value))) {
+        return `"${tableIdentifier(value)}" already exists.`;
+      }
+      return undefined;
+    },
+  });
+  if (p.isCancel(name)) return null;
+
+  const onDelete = await p.select({
+    message: "Cascade behavior when either referenced row is deleted",
+    options: ON_DELETE_ACTIONS.map((a) => ({ value: a, label: a })),
+    initialValue: "cascade" as OnDeleteAction,
+  });
+  if (p.isCancel(onDelete)) return null;
+
+  const includeTimestamps = await p.confirm({
+    message: "Add createdAt / updatedAt timestamp columns?",
+    initialValue: true,
+  });
+  if (p.isCancel(includeTimestamps)) return null;
+
+  const addExtra = await p.confirm({
+    message: "Add extra attributes to the junction table (e.g. role, quantity)?",
+    initialValue: false,
+  });
+  if (p.isCancel(addExtra)) return null;
+
+  const baseSpec = buildJunctionTableSpec({ leftTable, rightTable, name, includeTimestamps, onDelete });
+  let extraColumns: ColumnSpec[] = [];
+  if (addExtra) {
+    const cols = await promptForColumns(
+      existingTables,
+      baseSpec.columns.map((c) => columnIdentifier(c.name))
+    );
+    if (cols === null) return null;
+    extraColumns = cols;
+  }
+
+  return buildJunctionTableSpec({ leftTable, rightTable, name, includeTimestamps, onDelete, extraColumns });
 }
 
 async function runAddTable(args: string[]): Promise<void> {
   p.intro("create-backon add-table");
   if (!(await ensureSchemaSupport())) return;
 
-  const [forcedName] = args;
+  const junctionFlag = args.includes("--junction");
+  const positional = args.filter((a) => a !== "--junction");
+  const [forcedName] = positional;
   let existingTables = await readSchemaTables();
   let first = true;
 
   // eslint-disable-next-line no-constant-condition
   while (true) {
-    const spec = await collectTableSpec(existingTables, first ? forcedName : undefined);
+    const spec =
+      first && junctionFlag
+        ? await collectJunctionTableSpec(existingTables)
+        : await collectTableSpec(existingTables, first ? forcedName : undefined);
     first = false;
     if (!spec) {
       p.cancel("Cancelled.");
@@ -364,6 +506,69 @@ async function runAddTable(args: string[]): Promise<void> {
   }
 
   p.outro("Done.");
+}
+
+async function runAddColumn(args: string[]): Promise<void> {
+  p.intro("create-backon add-column");
+  if (!(await ensureSchemaSupport())) return;
+
+  const existingTables = await readSchemaTables();
+  if (existingTables.length === 0) {
+    p.log.info("No tables yet — run `bun run add-table` first.");
+    return;
+  }
+
+  const [forcedTable, forcedCol] = args;
+  let tableId: string;
+  if (forcedTable) {
+    const candidate = tableIdentifier(forcedTable);
+    const match = existingTables.find((t) => t.identifier === candidate || t.identifier === forcedTable);
+    if (!match) {
+      p.log.error(`No table "${forcedTable}" found.`);
+      return;
+    }
+    tableId = match.identifier;
+  } else {
+    const choice = await p.select({
+      message: "Add a column to which table?",
+      options: existingTables.map((t) => ({ value: t.identifier, label: `${t.identifier} (${t.columns.length} columns)` })),
+    });
+    if (p.isCancel(choice)) {
+      p.cancel("Cancelled.");
+      return;
+    }
+    tableId = choice;
+  }
+
+  const target = existingTables.find((t) => t.identifier === tableId)!;
+  let colName = forcedCol;
+  if (!colName) {
+    const answer = await p.text({
+      message: "Column name",
+      placeholder: "e.g. avatarUrl",
+      validate: (value) => {
+        if (!value) return "Required.";
+        const key = columnIdentifier(value);
+        if (target.columns.some((c) => c.key === key)) return `"${key}" already exists on ${tableId}.`;
+        return undefined;
+      },
+    });
+    if (p.isCancel(answer)) {
+      p.cancel("Cancelled.");
+      return;
+    }
+    colName = answer;
+  }
+
+  const spec = await promptSingleColumn(colName, existingTables);
+  if (!spec) {
+    p.cancel("Cancelled.");
+    return;
+  }
+
+  const { columnKey, filePath } = await addColumn(tableId, spec);
+  p.log.success(`Added column "${columnKey}" to "${tableId}" in ${filePath}.`);
+  p.outro("Run `bun run db:generate` to create a migration.");
 }
 
 async function runRemoveTable(args: string[]): Promise<void> {
@@ -416,7 +621,7 @@ async function runRemoveTable(args: string[]): Promise<void> {
 }
 
 /** server-config's single-shot version of runAddTable() — no internal "add another?" loop, since runServerConfig()'s own while loop already re-shows state and re-prompts after every action. */
-async function serverConfigAddTable(existingTables: ParsedTable[]): Promise<void> {
+async function serverConfigAddTable(existingTables: ParsedTable[]): Promise<string | void> {
   const spec = await collectTableSpec(existingTables);
   if (!spec) {
     p.cancel("Cancelled.");
@@ -424,20 +629,81 @@ async function serverConfigAddTable(existingTables: ParsedTable[]): Promise<void
   }
   const { filePath, identifier } = await addTable(spec);
   p.log.success(`Added table "${identifier}" to ${filePath}. Run \`bun run db:generate\` next.`);
+  return `Added table "${identifier}"`;
 }
 
-async function serverConfigRemoveTable(existingTables: ParsedTable[]): Promise<void> {
+async function serverConfigAddJunctionTable(existingTables: ParsedTable[]): Promise<string | void> {
+  const spec = await collectJunctionTableSpec(existingTables);
+  if (!spec) {
+    p.cancel("Cancelled.");
+    return;
+  }
+  const { filePath, identifier } = await addTable(spec);
+  p.log.success(`Added junction table "${identifier}" to ${filePath}. Run \`bun run db:generate\` next.`);
+  return `Added junction table "${identifier}"`;
+}
+
+async function serverConfigAddColumn(existingTables: ParsedTable[], forcedTable?: ParsedTable): Promise<string | void> {
+  if (existingTables.length === 0) {
+    p.log.info("No tables yet — add a table first.");
+    return;
+  }
+  let target = forcedTable;
+  if (!target) {
+    const choice = await p.select({
+      message: "Add a column to which table?",
+      options: existingTables.map((t) => ({ value: t.identifier, label: `${t.identifier} (${t.columns.length} columns)` })),
+    });
+    if (p.isCancel(choice)) {
+      p.cancel("Cancelled.");
+      return;
+    }
+    target = existingTables.find((t) => t.identifier === choice);
+  }
+  if (!target) return;
+
+  const colName = await p.text({
+    message: `New column name on "${target.identifier}"`,
+    placeholder: "e.g. avatarUrl",
+    validate: (value) => {
+      if (!value) return "Required.";
+      const key = columnIdentifier(value);
+      if (target!.columns.some((c) => c.key === key)) return `"${key}" already exists on ${target!.identifier}.`;
+      return undefined;
+    },
+  });
+  if (p.isCancel(colName)) {
+    p.cancel("Cancelled.");
+    return;
+  }
+
+  const spec = await promptSingleColumn(colName, existingTables);
+  if (!spec) {
+    p.cancel("Cancelled.");
+    return;
+  }
+
+  const { columnKey, filePath } = await addColumn(target.identifier, spec);
+  p.log.success(`Added column "${columnKey}" to "${target.identifier}" in ${filePath}.`);
+  return `Added column "${target.identifier}.${columnKey}"`;
+}
+
+async function serverConfigRemoveTable(existingTables: ParsedTable[], forcedTable?: ParsedTable): Promise<string | void> {
   if (existingTables.length === 0) {
     p.log.info("No tables yet.");
     return;
   }
-  const choice = await p.select({
-    message: "Remove which table?",
-    options: existingTables.map((t) => ({ value: t.identifier, label: `${t.identifier} (${t.columns.length} columns)` })),
-  });
-  if (p.isCancel(choice)) {
-    p.cancel("Cancelled.");
-    return;
+  let choice = forcedTable?.identifier;
+  if (!choice) {
+    const picked = await p.select({
+      message: "Remove which table?",
+      options: existingTables.map((t) => ({ value: t.identifier, label: `${t.identifier} (${t.columns.length} columns)` })),
+    });
+    if (p.isCancel(picked)) {
+      p.cancel("Cancelled.");
+      return;
+    }
+    choice = picked;
   }
   const confirmed = await p.confirm({
     message: `Remove table "${choice}" from schema.ts? Nothing is dropped from the actual database until you run a migration.`,
@@ -449,6 +715,7 @@ async function serverConfigRemoveTable(existingTables: ParsedTable[]): Promise<v
   }
   const { filePath } = await removeTable(choice);
   p.log.success(`Removed "${choice}" from ${filePath}. Run \`bun run db:generate\` next.`);
+  return `Removed table "${choice}"`;
 }
 
 function suggestMethodName(verb: HttpVerb, path: string): string {
@@ -520,7 +787,7 @@ async function runAddMethod(): Promise<void> {
       message: "Path (relative to this endpoint's mount)",
       placeholder: defaultPath,
       initialValue: defaultPath,
-      validate: (value) => (!value.startsWith("/") ? 'Must start with "/".' : undefined),
+      validate: (value) => (!value?.startsWith("/") ? 'Must start with "/".' : undefined),
     });
     if (p.isCancel(path)) {
       p.cancel("Cancelled.");
@@ -534,7 +801,7 @@ async function runAddMethod(): Promise<void> {
       placeholder: defaultName,
       initialValue: defaultName,
       validate: (value) => {
-        if (!IDENTIFIER_PATTERN.test(value)) return "Must be a valid identifier.";
+        if (!value || !IDENTIFIER_PATTERN.test(value)) return "Must be a valid identifier.";
         if (existingMethods.some((m) => m.name === value)) return `"${value}" is already used in this endpoint.`;
         return undefined;
       },
@@ -675,7 +942,7 @@ async function serverConfigAddMethod(summaries: EndpointSummary[]): Promise<void
     message: "Path (relative to this endpoint's mount)",
     placeholder: defaultPath,
     initialValue: defaultPath,
-    validate: (value) => (!value.startsWith("/") ? 'Must start with "/".' : undefined),
+    validate: (value) => (!value?.startsWith("/") ? 'Must start with "/".' : undefined),
   });
   if (p.isCancel(path)) {
     p.cancel("Cancelled.");
@@ -688,7 +955,7 @@ async function serverConfigAddMethod(summaries: EndpointSummary[]): Promise<void
     placeholder: defaultName,
     initialValue: defaultName,
     validate: (value) => {
-      if (!IDENTIFIER_PATTERN.test(value)) return "Must be a valid identifier.";
+      if (!value || !IDENTIFIER_PATTERN.test(value)) return "Must be a valid identifier.";
       if (existingMethods.some((m) => m.name === value)) return `"${value}" is already used in this endpoint.`;
       return undefined;
     },
@@ -798,7 +1065,7 @@ async function serverConfigModifyMethod(summaries: EndpointSummary[]): Promise<v
   const path = await p.text({
     message: "Path (relative to this endpoint's mount)",
     initialValue: old.path,
-    validate: (value) => (!value.startsWith("/") ? 'Must start with "/".' : undefined),
+    validate: (value) => (!value?.startsWith("/") ? 'Must start with "/".' : undefined),
   });
   if (p.isCancel(path)) {
     p.cancel("Cancelled.");
@@ -809,7 +1076,7 @@ async function serverConfigModifyMethod(summaries: EndpointSummary[]): Promise<v
     message: "Name (controller export + service function)",
     initialValue: old.name,
     validate: (value) => {
-      if (!IDENTIFIER_PATTERN.test(value)) return "Must be a valid identifier.";
+      if (!value || !IDENTIFIER_PATTERN.test(value)) return "Must be a valid identifier.";
       if (others.some((m) => m.name === value)) return `"${value}" is already used in this endpoint.`;
       return undefined;
     },
@@ -850,6 +1117,87 @@ async function serverConfigModifyMethod(summaries: EndpointSummary[]): Promise<v
 }
 
 async function runServerConfig(): Promise<void> {
+  if (process.stdin.isTTY && process.stdout.isTTY) {
+    await runServerConfigTui({
+      loadSnapshot: async () => {
+        const project = await detectProject();
+        const dbStatus = await detectDbStatus();
+        const schemaCapable = dbStatus.driver === "neon" || dbStatus.driver === "postgres";
+        const [endpoints, tables, doctor] = await Promise.all([
+          listEndpointsWithMethods(),
+          schemaCapable ? readSchemaTables() : Promise.resolve([]),
+          runDoctor(),
+        ]);
+        return {
+          root: project.root,
+          framework: project.framework,
+          language: project.ext === "ts" ? "TypeScript" : "JavaScript",
+          dbStatus,
+          schemaCapable,
+          endpoints,
+          tables,
+          issues: doctor.issues,
+        };
+      },
+      addEndpoint: async () => {
+        await serverConfigAddEndpoint();
+      },
+      removeEndpoint: async (ep) => {
+        const summaries = await listEndpointsWithMethods();
+        if (ep) {
+          const confirmed = await p.confirm({
+            message: `Remove src/endpoints/${ep.route} and unmount it? This deletes the folder.`,
+            initialValue: false,
+          });
+          if (!p.isCancel(confirmed) && confirmed) await removeRoute(ep.route);
+        } else {
+          await serverConfigRemoveEndpoint(summaries);
+        }
+      },
+      addCrud: async (ep) => {
+        if (!ep) {
+          await serverConfigAddEndpoint();
+          return;
+        }
+        logCrudResult(await addCrudMethods(ep.route));
+      },
+      addMethod: async () => {
+        await serverConfigAddMethod(await listEndpointsWithMethods());
+      },
+      modifyMethod: async () => {
+        await serverConfigModifyMethod(await listEndpointsWithMethods());
+      },
+      removeMethod: async () => {
+        await serverConfigRemoveMethod(await listEndpointsWithMethods());
+      },
+      addTable: async (tables) => {
+        if (await ensureSchemaSupport()) await serverConfigAddTable(tables);
+      },
+      addJunctionTable: async (tables) => {
+        if (await ensureSchemaSupport()) await serverConfigAddJunctionTable(tables);
+      },
+      addColumn: async (tbl, tables) => {
+        if (await ensureSchemaSupport()) await serverConfigAddColumn(tables, tbl);
+      },
+      removeTable: async (tbl, tables) => {
+        if (await ensureSchemaSupport()) await serverConfigRemoveTable(tables, tbl);
+      },
+      generateClient: async () => {
+        const { root, ext } = await detectProject();
+        const res = spawnSync("bun", ["run", `scripts/generate-client.${ext}`], { cwd: root, encoding: "utf-8" });
+        if (res.status !== 0) throw new Error((res.stderr || res.stdout || "generate-client failed").trim());
+        return "Generated client/api." + ext;
+      },
+      generateDocs: async () => {
+        const { root, ext } = await detectProject();
+        const res = spawnSync("bun", ["run", `scripts/generate-docs.${ext}`], { cwd: root, encoding: "utf-8" });
+        if (res.status !== 0) throw new Error((res.stderr || res.stdout || "generate-docs failed").trim());
+        return "Generated openapi.json + docs.html";
+      },
+    });
+    return;
+  }
+
   p.intro("create-backon server-config");
 
   // eslint-disable-next-line no-constant-condition
@@ -873,6 +1221,8 @@ async function runServerConfig(): Promise<void> {
         { value: "remove-method", label: "Remove a method" },
         { value: "modify-method", label: "Modify a method" },
         { value: "add-table", label: "Add a database table" },
+        { value: "add-junction", label: "Add a junction table (M:N)" },
+        { value: "add-column", label: "Add a column to a table" },
         { value: "remove-table", label: "Remove a database table" },
         { value: "exit", label: "Exit" },
       ],
@@ -898,6 +1248,12 @@ async function runServerConfig(): Promise<void> {
           break;
         case "add-table":
           if (await ensureSchemaSupport()) await serverConfigAddTable(await readSchemaTables());
+          break;
+        case "add-junction":
+          if (await ensureSchemaSupport()) await serverConfigAddJunctionTable(await readSchemaTables());
+          break;
+        case "add-column":
+          if (await ensureSchemaSupport()) await serverConfigAddColumn(await readSchemaTables());
           break;
         case "remove-table":
           if (await ensureSchemaSupport()) await serverConfigRemoveTable(await readSchemaTables());
@@ -954,6 +1310,10 @@ async function main() {
   }
   if (subcommand && ADD_TABLE_SUBCOMMANDS.has(subcommand)) {
     await runAddTable(rest);
+    return;
+  }
+  if (subcommand && ADD_COLUMN_SUBCOMMANDS.has(subcommand)) {
+    await runAddColumn(rest);
     return;
   }
   if (subcommand && REMOVE_TABLE_SUBCOMMANDS.has(subcommand)) {

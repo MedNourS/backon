@@ -62,4 +62,16 @@ describe("express createApp", () => {
     expect(res.status).toBe(500);
     expect(res.body).not.toEqual({ error: { code: "internal_error", message: "Something went wrong" } });
   });
+
+  it("omits Access-Control-Allow-Credentials by default and sends it when credentials: true", async () => {
+    const defaultApp = createApp({ allowedOrigins: ["http://localhost:5173"] });
+    const defaultRes = await request(defaultApp).get("/health").set("Origin", "http://localhost:5173");
+    expect(defaultRes.headers["access-control-allow-origin"]).toBe("http://localhost:5173");
+    expect(defaultRes.headers["access-control-allow-credentials"]).toBeUndefined();
+
+    const credApp = createApp({ allowedOrigins: ["http://localhost:5173"], credentials: true });
+    const credRes = await request(credApp).get("/health").set("Origin", "http://localhost:5173");
+    expect(credRes.headers["access-control-allow-origin"]).toBe("http://localhost:5173");
+    expect(credRes.headers["access-control-allow-credentials"]).toBe("true");
+  });
 });

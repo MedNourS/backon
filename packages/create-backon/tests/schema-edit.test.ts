@@ -3,8 +3,8 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { generateProject } from "../src/generate";
-import { addTable, removeTable, parseSchemaTables, formatTablesDashboard } from "../src/schema-edit";
-import type { TableSpec } from "../src/templates/schema";
+import { addColumn, addTable, removeTable, parseSchemaTables, formatTablesDashboard } from "../src/schema-edit";
+import { buildJunctionTableSpec, type TableSpec } from "../src/templates/schema";
 
 const cleanupDirs: string[] = [];
 
@@ -223,6 +223,69 @@ describe("addTable / removeTable", () => {
     const root = await scaffoldNeon();
     await addTable(USERS_TABLE, root);
     await expect(removeTable("nonexistent", root)).rejects.toThrow(/No table "nonexistent"/);
+  });
+
+  it("supports expanded column types, timestamps, FK cascades, junction tables, and addColumn", async () => {
+    const root = await scaffoldNeon();
+
+    await addTable(
+      {
+        name: "users",
+        includeId: true,
+        includeTimestamps: true,
+        columns: [
+          { name: "handle", type: "varchar", varcharLength: 64, notNull: true, unique: true, defaultExpr: "" },
+          { name: "metadata", type: "jsonb", notNull: false, unique: false, defaultExpr: ".default({})" },
+        ],
+      },
+      root
+    );
+
+    await addTable(
+      {
+        name: "courses",
+        includeId: true,
+        columns: [
+          { name: "credits", type: "numeric", notNull: true, unique: false, defaultExpr: "" },
+          { name: "rating", type: "real", notNull: false, unique: false, defaultExpr: "" },
+          { name: "starts on", type: "date", notNull: false, unique: false, defaultExpr: "" },
+        ],
+      },
+      root
+    );
+
+    const junctionSpec = buildJunctionTableSpec({
+      leftTable: "users",
+      rightTable: "courses",
+      includeTimestamps: true,
+      onDelete: "cascade",
+      extraColumns: [{ name: "role", type: "text", notNull: true, unique: false, defaultExpr: '.default("student")' }],
+    });
+    await addTable(junctionSpec, root);
+
+    await addColumn(
+      "courses",
+      { name: "instructor id", type: "integer", notNull: false, unique: false, defaultExpr: "", references: "users", onDelete: "set null" },
+      root
+    );
+
+    const contents = await readFile(join(root, "src/config/schema.ts"), "utf-8");
+    expect(contents).toContain('handle: varchar("handle", { length: 64 }).notNull().unique()');
+    expect(contents).toContain('metadata: jsonb("metadata").default({})');
+    expect(contents).toContain('createdAt: timestamp("created_at").notNull().defaultNow()');
+    expect(contents).toContain('primaryKey({ columns: [table.userId, table.courseId] })');
+    expect(contents).toContain('references(() => users.id, { onDelete: "cascade" })');
+    expect(contents).toContain('instructorId: integer("instructor_id").references(() => users.id, { onDelete: "set null" })');
+
+    const tables = parseSchemaTables(contents);
+    const junction = tables.find((t) => t.identifier === "usersCourses")!;
+    expect(junction.isJunction).toBe(true);
+    expect(junction.columns.map((c) => c.key)).toEqual(["userId", "courseId", "role", "createdAt", "updatedAt"]);
+    expect(tables.find((t) => t.identifier === "courses")!.columns.some((c) => c.key === "instructorId")).toBe(true);
+
+    await expect(
+      addColumn("courses", { name: "credits", type: "integer", notNull: true, unique: false, defaultExpr: "" }, root)
+    ).rejects.toThrow(/already exists/);
   });
 });
 

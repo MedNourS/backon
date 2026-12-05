@@ -14,7 +14,11 @@ export { logger } from "../logger";
 export { requireEnv } from "../require-env";
 
 export { requireAuth } from "./require-auth";
-export type { VerifyJwtOptions } from "../auth-core";
+export { signJwt } from "../auth-core";
+export type { VerifyJwtOptions, SignJwtOptions } from "../auth-core";
+
+export { cacheControl } from "./cache-control";
+export type { CacheControlOptions } from "./cache-control";
 
 export { rateLimit } from "./rate-limit";
 export type { RateLimitOptions } from "./rate-limit";

@@ -1,5 +1,5 @@
 import type { Request, Response, NextFunction } from "express";
-import type { ZodType } from "zod";
+import { z, type ZodType } from "zod";
 import { AppError } from "../error";
 import { createContext, type BackonContext } from "./types";
 
@@ -57,7 +57,7 @@ export function defineRoute<B = undefined, Q = undefined, P = undefined>(
       if (schema.body) {
         const parsed = schema.body.safeParse(req.body ?? {});
         if (!parsed.success) {
-          throw new AppError(400, "invalid_body", "Request body failed validation", parsed.error.flatten());
+          throw new AppError(400, "invalid_body", "Request body failed validation", z.flattenError(parsed.error));
         }
         body = parsed.data;
       }
@@ -65,7 +65,7 @@ export function defineRoute<B = undefined, Q = undefined, P = undefined>(
       if (schema.query) {
         const parsed = schema.query.safeParse(req.query);
         if (!parsed.success) {
-          throw new AppError(400, "invalid_query", "Query params failed validation", parsed.error.flatten());
+          throw new AppError(400, "invalid_query", "Query params failed validation", z.flattenError(parsed.error));
         }
         query = parsed.data;
       }
@@ -73,7 +73,7 @@ export function defineRoute<B = undefined, Q = undefined, P = undefined>(
       if (schema.params) {
         const parsed = schema.params.safeParse(req.params);
         if (!parsed.success) {
-          throw new AppError(400, "invalid_params", "Route params failed validation", parsed.error.flatten());
+          throw new AppError(400, "invalid_params", "Route params failed validation", z.flattenError(parsed.error));
         }
         params = parsed.data;
       }

@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import { mkdtemp, rm, readFile, access } from "node:fs/promises";
+import { mkdtemp, rm, readFile, access, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { addRoute } from "../src/add-route";
 import { addMethod } from "../src/add-method";
 import { addCrudMethods } from "../src/crud-scaffold";
@@ -81,6 +81,13 @@ describe("generate-client script (TypeScript)", () => {
     await addRoute("users", root);
     await addCrudMethods("users", root);
     await runGenerateClient(root, "ts");
+
+    // Point @mednours/backon at the local workspace build so typechecking tests
+    // the current package types (e.g. Zod 4 / TS 7) rather than a stale npm release.
+    const pkgPath = join(root, "package.json");
+    const pkg = JSON.parse(await readFile(pkgPath, "utf-8"));
+    pkg.dependencies["@mednours/backon"] = resolve(import.meta.dir, "..", "..", "backon");
+    await writeFile(pkgPath, JSON.stringify(pkg, null, 2));
 
     const install = Bun.spawn(["bun", "install"], { cwd: root, stdout: "pipe", stderr: "pipe" });
     await install.exited;

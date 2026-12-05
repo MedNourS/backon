@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { createApp } from "../src/create-app";
+import { setCookie, getCookie, deleteCookie } from "../src/index";
 
 describe("createApp", () => {
   it("responds 200 on the built-in /health route", async () => {
@@ -42,5 +43,43 @@ describe("createApp", () => {
     expect(await res.json()).toEqual({
       error: { code: "internal_error", message: "Something went wrong" },
     });
+  });
+
+  it("omits Access-Control-Allow-Credentials by default and sends it when credentials: true", async () => {
+    const defaultApp = createApp({ allowedOrigins: ["http://localhost:5173"] });
+    const defaultRes = await defaultApp.request("/health", {
+      headers: { Origin: "http://localhost:5173" },
+    });
+    expect(defaultRes.headers.get("access-control-allow-origin")).toBe("http://localhost:5173");
+    expect(defaultRes.headers.get("access-control-allow-credentials")).toBeNull();
+
+    const credApp = createApp({ allowedOrigins: ["http://localhost:5173"], credentials: true });
+    const credRes = await credApp.request("/health", {
+      headers: { Origin: "http://localhost:5173" },
+    });
+    expect(credRes.headers.get("access-control-allow-origin")).toBe("http://localhost:5173");
+    expect(credRes.headers.get("access-control-allow-credentials")).toBe("true");
+  });
+
+  it("re-exports cookie helpers from the root entry", async () => {
+    const app = createApp();
+    app.post("/login", (c) => {
+      setCookie(c, "session", "abc", { httpOnly: true, path: "/" });
+      return c.json({ ok: true });
+    });
+    app.get("/me", (c) => c.json({ session: getCookie(c, "session") ?? null }));
+    app.post("/logout", (c) => {
+      deleteCookie(c, "session", { path: "/" });
+      return c.json({ ok: true });
+    });
+
+    const loginRes = await app.request("/login", { method: "POST" });
+    expect(loginRes.headers.get("set-cookie")).toContain("session=abc");
+
+    const meRes = await app.request("/me", { headers: { Cookie: "session=abc" } });
+    expect(await meRes.json()).toEqual({ session: "abc" });
+
+    const logoutRes = await app.request("/logout", { method: "POST" });
+    expect(logoutRes.headers.get("set-cookie")).toContain("session=;");
   });
 });

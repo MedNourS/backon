@@ -1,5 +1,4 @@
-import { zodToJsonSchema } from "zod-to-json-schema";
-import type { ZodType } from "zod";
+import { z, type ZodType } from "zod";
 
 export interface OpenApiOptions {
   /** Defaults to "API". */
@@ -32,12 +31,16 @@ function paramNames(path: string): string[] {
     .filter((name): name is string => name !== undefined);
 }
 
+function toOpenApiSchema(schema: ZodType<unknown>): Record<string, unknown> {
+  return z.toJSONSchema(schema, { target: "openapi-3.0", unrepresentable: "any" }) as Record<string, unknown>;
+}
+
 function buildOperation(path: string, schema: RouteSchemaLike): Record<string, unknown> {
   const operation: Record<string, unknown> = { responses: { "200": { description: "Success" } } };
   const parameters: unknown[] = [];
 
   if (schema.params) {
-    const jsonSchema = zodToJsonSchema(schema.params, { target: "openApi3" }) as Record<string, any>;
+    const jsonSchema = toOpenApiSchema(schema.params) as Record<string, any>;
     for (const name of paramNames(path)) {
       parameters.push({
         name,
@@ -49,7 +52,7 @@ function buildOperation(path: string, schema: RouteSchemaLike): Record<string, u
   }
 
   if (schema.query) {
-    const jsonSchema = zodToJsonSchema(schema.query, { target: "openApi3" }) as Record<string, any>;
+    const jsonSchema = toOpenApiSchema(schema.query) as Record<string, any>;
     const required = new Set(jsonSchema.required ?? []);
     for (const [name, propSchema] of Object.entries(jsonSchema.properties ?? {})) {
       parameters.push({ name, in: "query", required: required.has(name), schema: propSchema });
@@ -61,7 +64,7 @@ function buildOperation(path: string, schema: RouteSchemaLike): Record<string, u
   if (schema.body) {
     operation.requestBody = {
       required: true,
-      content: { "application/json": { schema: zodToJsonSchema(schema.body, { target: "openApi3" }) } },
+      content: { "application/json": { schema: toOpenApiSchema(schema.body) } },
     };
   }
 

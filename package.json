@@ -5,6 +5,9 @@
   "scripts": {
     "test": "bun test",
     "typecheck": "bun run --filter='*' typecheck",
+    "build": "bun run --filter='*' build",
+    "check": "bun run typecheck && bun run build && bun test",
+    "outdated": "bun outdated",
     "release": "bash scripts/release.sh"
   }
 }

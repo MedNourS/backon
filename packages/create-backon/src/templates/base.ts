@@ -520,17 +520,17 @@ export function renderPackageJson(
     framework === "express"
       ? {
           "@mednours/backon": "latest",
-          express: "^4.21.0",
+          express: "^5.3.0",
           cors: "^2.8.5",
           helmet: "^8.0.0",
           compression: "^1.7.5",
-          zod: "^3.24.1",
+          zod: "^4.6.7",
           ...dbDependencies(db),
         }
       : {
           "@mednours/backon": "latest",
-          hono: "^4.6.14",
-          zod: "^3.24.1",
+          hono: "^4.13.23",
+          zod: "^4.6.7",
           ...dbDependencies(db),
         };
 
@@ -545,14 +545,14 @@ export function renderPackageJson(
       : framework === "express"
         ? {
             "@types/bun": "latest",
-            "@types/express": "^4.17.21",
-            typescript: "^5.7.2",
+            "@types/express": "^5.0.6",
+            typescript: "^7.0.2",
             ...dbDevDependencies(db),
             ...dbTypeOnlyDevDependencies(db),
           }
         : {
             "@types/bun": "latest",
-            typescript: "^5.7.2",
+            typescript: "^7.0.2",
             ...dbDevDependencies(db),
             ...dbTypeOnlyDevDependencies(db),
           };
@@ -593,6 +593,7 @@ export function renderPackageJson(
     // directly (not create-backon) — schema.ts is a real drizzle-kit
     // config target, no wrapper needed.
     scripts["add-table"] = "bunx create-backon add-table";
+    scripts["add-column"] = "bunx create-backon add-column";
     scripts["remove-table"] = "bunx create-backon remove-table";
     scripts["db:generate"] = "drizzle-kit generate";
     scripts["db:migrate"] = "drizzle-kit migrate";

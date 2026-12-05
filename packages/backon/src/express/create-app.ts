@@ -12,6 +12,11 @@ export interface CreateAppOptions {
   allowedOrigins?: string[];
   /** Max request body size in bytes. Defaults to 1mb. */
   bodyLimitBytes?: number;
+  /**
+   * Allow browsers to send and accept cookies on cross-origin requests
+   * (`Access-Control-Allow-Credentials: true`). Off by default.
+   */
+  credentials?: boolean;
 }
 
 const DEFAULT_BODY_LIMIT_BYTES = 1024 * 1024; // 1mb
@@ -50,7 +55,12 @@ export function createApp(options: CreateAppOptions = {}): Express {
   app.use(helmet());
 
   const allowedOrigins = resolveAllowedOrigins(options);
-  app.use(cors({ origin: allowedOrigins.length ? allowedOrigins : false }));
+  app.use(
+    cors({
+      origin: allowedOrigins.length ? allowedOrigins : false,
+      credentials: options.credentials ?? false,
+    })
+  );
 
   app.use(compression());
   app.use(express.json({ limit: options.bodyLimitBytes ?? DEFAULT_BODY_LIMIT_BYTES }));

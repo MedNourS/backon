@@ -36,6 +36,9 @@ export function generateOpenApiSpec(app: Hono<any>, options: OpenApiOptions = {}
  */
 export function serveApiDocs(app: Hono<any>, path = "/docs", options: OpenApiOptions = {}): void {
   const specPath = `${path}/openapi.json`;
-  app.get(specPath, (c) => c.json(generateOpenApiSpec(app, options)));
-  app.get(path, (c) => c.html(apiReferenceHtmlInline(generateOpenApiSpec(app, options), options.title)));
+  const spec = generateOpenApiSpec(app, options);
+  const specJson = JSON.stringify(spec);
+  const html = apiReferenceHtmlInline(spec, options.title);
+  app.get(specPath, (c) => c.body(specJson, 200, { "Content-Type": "application/json; charset=UTF-8" }));
+  app.get(path, (c) => c.html(html));
 }

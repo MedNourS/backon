@@ -16,6 +16,14 @@ export interface CreateAppOptions {
   allowedOrigins?: string[];
   /** Max request body size in bytes. Defaults to 1mb. */
   bodyLimitBytes?: number;
+  /**
+   * Allow browsers to send and accept cookies on cross-origin requests
+   * (`Access-Control-Allow-Credentials: true`). Off by default — only needed
+   * when frontend and API live on different origins (alongside
+   * `credentials: "include"` on frontend fetches). Safe with `allowedOrigins`
+   * because backon uses an explicit allowlist, never `*`.
+   */
+  credentials?: boolean;
 }
 
 const DEFAULT_BODY_LIMIT_BYTES = 1024 * 1024; // 1mb
@@ -45,6 +53,7 @@ export function createApp(options: CreateAppOptions = {}) {
     "*",
     cors({
       origin: resolveAllowedOrigins(options),
+      credentials: options.credentials ?? false,
     })
   );
   app.use("*", compress());

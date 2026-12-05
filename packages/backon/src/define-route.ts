@@ -1,4 +1,4 @@
-import type { ZodType } from "zod";
+import { z, type ZodType } from "zod";
 import { AppError } from "./error";
 import type { BackonContext } from "./types";
 
@@ -53,10 +53,12 @@ export function defineRoute<B = undefined, Q = undefined, P = undefined>(
     let params = undefined as P;
 
     if (schema.body) {
-      const raw = await c.req.json().catch(() => ({}));
+      const contentLength = c.req.header("content-length");
+      const hasBody = c.req.raw.body !== null && contentLength !== "0";
+      const raw = hasBody ? await c.req.json().catch(() => ({})) : {};
       const parsed = schema.body.safeParse(raw);
       if (!parsed.success) {
-        throw new AppError(400, "invalid_body", "Request body failed validation", parsed.error.flatten());
+        throw new AppError(400, "invalid_body", "Request body failed validation", z.flattenError(parsed.error));
       }
       body = parsed.data;
     }
@@ -65,7 +67,7 @@ export function defineRoute<B = undefined, Q = undefined, P = undefined>(
       const raw = c.req.query();
       const parsed = schema.query.safeParse(raw);
       if (!parsed.success) {
-        throw new AppError(400, "invalid_query", "Query params failed validation", parsed.error.flatten());
+        throw new AppError(400, "invalid_query", "Query params failed validation", z.flattenError(parsed.error));
       }
       query = parsed.data;
     }
@@ -74,7 +76,7 @@ export function defineRoute<B = undefined, Q = undefined, P = undefined>(
       const raw = c.req.param();
       const parsed = schema.params.safeParse(raw);
       if (!parsed.success) {
-        throw new AppError(400, "invalid_params", "Route params failed validation", parsed.error.flatten());
+        throw new AppError(400, "invalid_params", "Route params failed validation", z.flattenError(parsed.error));
       }
       params = parsed.data;
     }
