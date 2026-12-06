@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import request from "supertest";
 import { z } from "zod";
 import {
+  AppError,
   cacheControl,
   createApp,
   defineRoute,
@@ -10,6 +11,7 @@ import {
   setSignedCookie,
   signJwt,
 } from "../src/index";
+import { extractBearerToken } from "../src/auth-core";
 import {
   attachErrorHandler,
   cacheControl as expressCacheControl,
@@ -107,6 +109,30 @@ describe("cacheControl middleware (Hono & Express)", () => {
     );
     const expPub = await request(expressApp).get("/public");
     expect(expPub.headers["cache-control"]).toBe("public, max-age=0, s-maxage=120, stale-while-revalidate=600");
+  });
+
+  it("does not apply caching headers to 4xx/5xx error responses in Hono or Express", async () => {
+    const honoApp = createApp();
+    honoApp.get("/fail", cacheControl({ sMaxAge: 60 }), () => {
+      throw new AppError(404, "not_found", "Missing");
+    });
+    const honoErr = await honoApp.request("/fail");
+    expect(honoErr.status).toBe(404);
+    expect(honoErr.headers.get("cache-control")).toBeNull();
+
+    const expressApp = createExpressApp();
+    expressApp.get("/fail", expressCacheControl({ sMaxAge: 60 }), () => {
+      throw new AppError(404, "not_found", "Missing");
+    });
+    attachErrorHandler(expressApp);
+    const expErr = await request(expressApp).get("/fail");
+    expect(expErr.status).toBe(404);
+    expect(expErr.headers["cache-control"]).toBeUndefined();
+  });
+
+  it("rejects malformed Bearer headers with trailing tokens", () => {
+    expect(extractBearerToken("Bearer abc.def.ghi")).toBe("abc.def.ghi");
+    expect(extractBearerToken("Bearer abc.def.ghi extra")).toBeUndefined();
   });
 });
 

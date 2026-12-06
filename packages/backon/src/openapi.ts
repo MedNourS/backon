@@ -35,10 +35,12 @@ export function generateOpenApiSpec(app: Hono<any>, options: OpenApiOptions = {}
  *   serveApiDocs(app, "/docs", { title: "My API" });
  */
 export function serveApiDocs(app: Hono<any>, path = "/docs", options: OpenApiOptions = {}): void {
-  const specPath = `${path}/openapi.json`;
+  const basePath = path === "/" ? "" : path.replace(/\/+$/, "");
+  const docPath = basePath || "/";
+  const specPath = `${basePath}/openapi.json`;
   const spec = generateOpenApiSpec(app, options);
   const specJson = JSON.stringify(spec);
   const html = apiReferenceHtmlInline(spec, options.title);
   app.get(specPath, (c) => c.body(specJson, 200, { "Content-Type": "application/json; charset=UTF-8" }));
-  app.get(path, (c) => c.html(html));
+  app.get(docPath, (c) => c.html(html));
 }

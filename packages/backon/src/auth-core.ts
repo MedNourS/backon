@@ -61,9 +61,8 @@ export function verifyJwt(token: string, options: VerifyJwtOptions): Promise<JWT
 /** Pulls the token out of a `Bearer <token>` Authorization header, or undefined if it's missing/malformed. */
 export function extractBearerToken(header: string | undefined): string | undefined {
   if (!header) return undefined;
-  const [scheme, token] = header.split(" ");
-  if (scheme?.toLowerCase() !== "bearer" || !token) return undefined;
-  return token;
+  const match = header.trim().match(/^Bearer\s+(\S+)$/i);
+  return match ? match[1] : undefined;
 }
 
 /** Parses one named cookie from a raw `Cookie` request header, decoding percent-encoding. */

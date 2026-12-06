@@ -1,12 +1,18 @@
 import type { Request, Response, NextFunction } from "express";
 import { AppError } from "../error";
-import { RateLimiter } from "../rate-limit-core";
+import { extractForwardedIp, RateLimiter } from "../rate-limit-core";
 
 export interface RateLimitOptions {
   /** Window size in ms. Defaults to 60_000 (1 minute). */
   windowMs?: number;
   /** Max requests allowed per key within the window. Defaults to 60. */
   max?: number;
+  /**
+   * Trust `X-Forwarded-For` / `X-Real-IP` headers when deriving the default key.
+   * Off by default because untrusted clients can spoof those headers; enable
+   * only when running behind a reverse proxy that sets/overwrites them.
+   */
+  trustProxy?: boolean;
   /** How to derive the bucket key from a request. Defaults to the caller's IP. */
   keyGenerator?: (req: Request) => string;
 }
@@ -22,7 +28,8 @@ const DEFAULT_MAX = 60;
  */
 export function rateLimit(options: RateLimitOptions = {}) {
   const limiter = new RateLimiter(options.windowMs ?? DEFAULT_WINDOW_MS, options.max ?? DEFAULT_MAX);
-  const keyGenerator = options.keyGenerator ?? defaultKey;
+  const trustProxy = options.trustProxy ?? false;
+  const keyGenerator = options.keyGenerator ?? ((req) => defaultKey(req, trustProxy));
 
   return function rateLimitMiddleware(req: Request, res: Response, next: NextFunction) {
     const result = limiter.check(keyGenerator(req));
@@ -35,6 +42,10 @@ export function rateLimit(options: RateLimitOptions = {}) {
   };
 }
 
-function defaultKey(req: Request): string {
-  return req.header("x-forwarded-for")?.split(",")[0]?.trim() ?? req.ip ?? "unknown";
+function defaultKey(req: Request, trustProxy: boolean): string {
+  if (trustProxy) {
+    const forwarded = extractForwardedIp(req.header("x-forwarded-for"), req.header("x-real-ip"));
+    if (forwarded) return forwarded;
+  }
+  return req.ip || "unknown";
 }

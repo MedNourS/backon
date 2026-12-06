@@ -67,4 +67,21 @@ describe("defineUpload", () => {
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ count: 1 });
   });
+
+  it("allows multipart uploads larger than createApp's JSON bodyLimitBytes up to maxFileSizeBytes", async () => {
+    const app = createApp({ bodyLimitBytes: 10 });
+    app.post(
+      "/upload",
+      defineUpload({ maxFileSizeBytes: 1024 }, async (c, { files }) =>
+        c.json({ size: files.file?.[0]?.size ?? 0 })
+      )
+    );
+
+    const form = new FormData();
+    form.append("file", textFile("big.txt", "x".repeat(200)));
+
+    const res = await app.request("/upload", { method: "POST", body: form });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ size: 200 });
+  });
 });

@@ -76,4 +76,20 @@ describe("serveApiDocs", () => {
     expect(html).toContain('"/ping"');
     expect(html).toContain("Ping API");
   });
+
+  it("normalizes trailing slashes on docs path and escapes HTML/script-closing payloads", async () => {
+    const app = createApp();
+    app.get("/ping", defineRoute({}, (c) => c.json({ pong: true })));
+    serveApiDocs(app, "/docs/", { title: "Evil </title><script>alert(1)</script>" });
+
+    const specRes = await app.request("/docs/openapi.json");
+    expect(specRes.status).toBe(200);
+
+    const pageRes = await app.request("/docs");
+    expect(pageRes.status).toBe(200);
+    const html = await pageRes.text();
+    expect(html).toContain("<title>Evil &lt;/title&gt;&lt;script&gt;alert(1)&lt;/script&gt;</title>");
+    expect(html).not.toContain("</script><script>alert(1)</script>");
+    expect(html).toContain("\\u003c/script>");
+  });
 });

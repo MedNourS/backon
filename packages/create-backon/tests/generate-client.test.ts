@@ -70,6 +70,26 @@ describe("generate-client script (TypeScript)", () => {
     expect(contents).toContain('remove: <T = unknown>(id: string) => request<T>("/users/" + id, { method: "DELETE" }),');
     expect(contents).toContain("export const ordersApi = {");
     expect(contents).toContain('new URLSearchParams(query as any).toString()');
+    expect(contents).toContain('res.status === 204');
+    expect(contents).toContain('init && init.body !== undefined');
+  });
+
+  it("does not false-match createBodySchema when only recreateBodySchema exists", async () => {
+    const cwd = await makeTmpDir();
+    const { root } = await generateProject(
+      { projectName: ".", framework: "hono", language: "typescript", db: "none", routes: [], copyEnv: false },
+      cwd
+    );
+    await addRoute("items", root);
+    await addMethod("items", { verb: "post", path: "/", name: "create", needsBody: false, needsQuery: false }, root);
+    await addMethod("items", { verb: "post", path: "/recreate", name: "recreate", needsBody: true, needsQuery: false }, root);
+
+    await runGenerateClient(root, "ts");
+
+    const contents = await readFile(join(root, "client/api.ts"), "utf-8");
+    expect(contents).toContain('create: <T = unknown>() => request<T>("/items", { method: "POST" }),');
+    expect(contents).toContain('recreate: <T = unknown>(body: z.infer<typeof recreateBodySchema>) =>');
+    expect(contents).not.toMatch(/\bcreateBodySchema\b/);
   });
 
   it("produces output that typechecks against the real project", async () => {

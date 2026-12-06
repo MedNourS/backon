@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { Hono } from "hono";
-import { serve, serveOnBun, serveOnNode } from "../src/serve";
+import { createShutdownHandler, serve, serveOnBun, serveOnNode } from "../src/serve";
 import type { Env } from "../src/types";
 
 // serve() itself just picks one of these two based on `typeof Bun`, and
@@ -57,5 +57,53 @@ describe("serveOnNode", () => {
     await new Promise<void>((resolve) => {
       server.close?.(() => resolve());
     });
+  });
+});
+
+describe("createShutdownHandler", () => {
+  it("waits for async Bun stop() / Node close() before exiting and ignores duplicate signals", async () => {
+    const events: string[] = [];
+    let releaseBun!: () => void;
+    const bunHandler = createShutdownHandler(
+      {
+        stop: () =>
+          new Promise<void>((resolve) => {
+            events.push("bun:stop-start");
+            releaseBun = () => {
+              events.push("bun:stop-done");
+              resolve();
+            };
+          }),
+      },
+      (code) => events.push(`exit:${code}`)
+    );
+
+    const firstCall = bunHandler("SIGTERM");
+    const secondCall = bunHandler("SIGINT");
+    expect(events).toEqual(["bun:stop-start"]);
+
+    releaseBun();
+    await Promise.all([firstCall, secondCall]);
+    expect(events).toEqual(["bun:stop-start", "bun:stop-done", "exit:0"]);
+
+    const nodeEvents: string[] = [];
+    let nodeCb!: () => void;
+    const nodeHandler = createShutdownHandler(
+      {
+        close: (cb) => {
+          nodeEvents.push("node:close-start");
+          nodeCb = () => {
+            nodeEvents.push("node:close-done");
+            cb?.();
+          };
+        },
+      },
+      (code) => nodeEvents.push(`exit:${code}`)
+    );
+    const nodePromise = nodeHandler("SIGTERM");
+    expect(nodeEvents).toEqual(["node:close-start"]);
+    nodeCb();
+    await nodePromise;
+    expect(nodeEvents).toEqual(["node:close-start", "node:close-done", "exit:0"]);
   });
 });

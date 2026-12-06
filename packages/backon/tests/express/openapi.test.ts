@@ -53,6 +53,22 @@ describe("express generateOpenApiSpec", () => {
 
     expect(spec.paths["/notes/{id}"]).toBeDefined();
   });
+
+  it("picks up routers mounted behind middleware or without a prefix", () => {
+    const app = createApp();
+    const guard = (_req: unknown, _res: unknown, next: () => void) => next();
+    const notes = Router();
+    notes.get("/:id", defineRoute({ params: z.object({ id: z.string() }) }, (c) => c.json({})));
+    app.use("/notes", guard, notes);
+
+    const rootRouter = Router();
+    rootRouter.get("/status", defineRoute({}, (c) => c.json({ ok: true })));
+    app.use(rootRouter);
+
+    const spec = generateOpenApiSpec(app) as any;
+    expect(spec.paths["/notes/{id}"]).toBeDefined();
+    expect(spec.paths["/status"]).toBeDefined();
+  });
 });
 
 describe("express serveApiDocs", () => {

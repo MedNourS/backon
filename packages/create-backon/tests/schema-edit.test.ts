@@ -286,6 +286,32 @@ describe("addTable / removeTable", () => {
     await expect(
       addColumn("courses", { name: "credits", type: "integer", notNull: true, unique: false, defaultExpr: "" }, root)
     ).rejects.toThrow(/already exists/);
+
+    // Referencing a table without an id column (such as a junction table) must fail cleanly.
+    await expect(
+      addColumn(
+        "courses",
+        { name: "junctionRef", type: "integer", notNull: false, unique: false, defaultExpr: "", references: "usersCourses" },
+        root
+      )
+    ).rejects.toThrow(/no "id" column/);
+
+    // Referencing a uuid-keyed table must emit uuid(...).references(...) instead of integer(...).
+    await addTable(
+      {
+        name: "orgs",
+        includeId: false,
+        columns: [{ name: "id", type: "uuid", notNull: true, unique: true, defaultExpr: ".defaultRandom()" }],
+      },
+      root
+    );
+    await addColumn(
+      "courses",
+      { name: "orgId", type: "integer", notNull: true, unique: false, defaultExpr: "", references: "orgs" },
+      root
+    );
+    const updatedSchema = await readFile(join(root, "src/config/schema.ts"), "utf-8");
+    expect(updatedSchema).toContain('orgId: uuid("org_id").references(() => orgs.id).notNull()');
   });
 });
 

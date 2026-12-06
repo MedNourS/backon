@@ -10,9 +10,13 @@ export type { CacheControlOptions };
 export function cacheControl(options: CacheControlOptions) {
   const headerValue = buildCacheControlHeader(options);
   return function cacheControlMiddleware(_req: Request, res: Response, next: NextFunction): void {
-    if (!res.getHeader("Cache-Control")) {
-      res.setHeader("Cache-Control", headerValue);
-    }
+    const origWriteHead = res.writeHead.bind(res) as (...args: unknown[]) => Response;
+    (res as unknown as { writeHead: (...args: unknown[]) => Response }).writeHead = (...args: unknown[]) => {
+      if (res.statusCode < 400 && !res.getHeader("Cache-Control")) {
+        res.setHeader("Cache-Control", headerValue);
+      }
+      return origWriteHead(...args);
+    };
     next();
   };
 }

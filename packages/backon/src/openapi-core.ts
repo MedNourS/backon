@@ -100,6 +100,20 @@ export function buildOpenApiDocument(routes: CollectedRoute[], options: OpenApiO
   };
 }
 
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function serializeInlineJson(value: unknown): string {
+  // Escape "<" so strings like "</script>" inside title/description/schemas cannot break out of the script tag.
+  return JSON.stringify(value).replace(/</g, "\\u003c");
+}
+
 function pageShell(title: string, config: Record<string, unknown>): string {
   // showDeveloperTools defaults to "localhost" in Scalar itself, which shows
   // a Configure/Share/Deploy toolbar above the reference — promotion for
@@ -109,7 +123,7 @@ function pageShell(title: string, config: Record<string, unknown>): string {
   return `<!doctype html>
 <html>
   <head>
-    <title>${title}</title>
+    <title>${escapeHtml(title)}</title>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
   </head>
@@ -117,7 +131,7 @@ function pageShell(title: string, config: Record<string, unknown>): string {
     <div id="api-reference"></div>
     <script src="https://cdn.jsdelivr.net/npm/@scalar/api-reference"></script>
     <script>
-      Scalar.createApiReference("#api-reference", ${JSON.stringify(fullConfig)});
+      Scalar.createApiReference("#api-reference", ${serializeInlineJson(fullConfig)});
     </script>
   </body>
 </html>

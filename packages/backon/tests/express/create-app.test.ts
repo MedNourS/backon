@@ -74,4 +74,18 @@ describe("express createApp", () => {
     expect(credRes.headers["access-control-allow-origin"]).toBe("http://localhost:5173");
     expect(credRes.headers["access-control-allow-credentials"]).toBe("true");
   });
+
+  it("returns 400 invalid_body on malformed JSON instead of 500", async () => {
+    const app = createApp();
+    app.post("/echo", (req, res) => res.json(req.body));
+    attachErrorHandler(app);
+
+    const res = await request(app)
+      .post("/echo")
+      .set("content-type", "application/json")
+      .send("{broken-json");
+
+    expect(res.status).toBe(400);
+    expect(res.body).toEqual({ error: { code: "invalid_body", message: "Invalid JSON request body" } });
+  });
 });

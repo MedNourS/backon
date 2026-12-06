@@ -31,7 +31,7 @@ const DEFAULT_BODY_LIMIT_BYTES = 1024 * 1024; // 1mb
 function resolveAllowedOrigins(options: CreateAppOptions): string[] {
   if (options.allowedOrigins) return options.allowedOrigins;
   const fromEnv = process.env.ALLOWED_ORIGINS;
-  return fromEnv ? fromEnv.split(",").map((origin) => origin.trim()) : [];
+  return fromEnv ? fromEnv.split(",").map((origin) => origin.trim()).filter(Boolean) : [];
 }
 
 /**
@@ -57,14 +57,21 @@ export function createApp(options: CreateAppOptions = {}) {
     })
   );
   app.use("*", compress());
-  app.use(
-    "*",
-    bodyLimit({
-      maxSize: options.bodyLimitBytes ?? DEFAULT_BODY_LIMIT_BYTES,
-      onError: (c) =>
-        c.json({ error: { code: "payload_too_large", message: "Request body too large" } }, 413),
-    })
-  );
+  const jsonBodyLimit = bodyLimit({
+    maxSize: options.bodyLimitBytes ?? DEFAULT_BODY_LIMIT_BYTES,
+    onError: (c) =>
+      c.json({ error: { code: "payload_too_large", message: "Request body too large" } }, 413),
+  });
+  app.use("*", async (c, next) => {
+    // Multipart uploads enforce their own maxFileSizeBytes inside defineUpload(),
+    // matching the Express adapter where express.json() only caps JSON bodies.
+    const contentType = c.req.header("content-type")?.toLowerCase() ?? "";
+    if (contentType.startsWith("multipart/form-data")) {
+      await next();
+      return;
+    }
+    return jsonBodyLimit(c, next);
+  });
 
   // Registered here, before createApp() returns, so it always gets the
   // middleware above (logging, secure headers, CORS, compression, body

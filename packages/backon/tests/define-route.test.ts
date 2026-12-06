@@ -61,4 +61,22 @@ describe("defineRoute", () => {
     expect(res.status).toBe(403);
     expect(await res.json()).toEqual({ error: { code: "forbidden", message: "Not allowed" } });
   });
+
+  it("rejects malformed JSON bodies with 400 invalid_body even when all schema fields are optional", async () => {
+    const app = createApp();
+    app.patch(
+      "/items",
+      defineRoute({ body: z.object({ title: z.string().optional() }) }, (c, { body }) => c.json(body))
+    );
+
+    const res = await app.request("/items", {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: "{not-valid-json",
+    });
+
+    expect(res.status).toBe(400);
+    const json = (await res.json()) as { error: { code: string } };
+    expect(json.error.code).toBe("invalid_body");
+  });
 });

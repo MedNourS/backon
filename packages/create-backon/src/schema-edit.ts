@@ -198,6 +198,18 @@ export interface AddTableResult {
   filePath: string;
 }
 
+function resolveReferenceType(tables: ParsedTable[], targetIdentifier: string, colName: string): "integer" | "uuid" {
+  const target = tables.find((t) => t.identifier === targetIdentifier);
+  if (!target) {
+    throw new Error(`Column "${colName}" references unknown table "${targetIdentifier}".`);
+  }
+  const idCol = target.columns.find((c) => c.key === "id");
+  if (!idCol) {
+    throw new Error(`Table "${targetIdentifier}" has no "id" column for "${colName}" to reference.`);
+  }
+  return idCol.type === "uuid" ? "uuid" : "integer";
+}
+
 /** Appends one `pgTable(...)` export to `schema.ts`. */
 export async function addTable(spec: TableSpec, cwd: string = process.cwd()): Promise<AddTableResult> {
   await requireNeonOrPostgres(cwd);
@@ -209,17 +221,18 @@ export async function addTable(spec: TableSpec, cwd: string = process.cwd()): Pr
   if (existingTables.some((t) => t.identifier === identifier)) {
     throw new Error(`"${identifier}" is already a table in ${path}.`);
   }
-  for (const col of spec.columns) {
-    if (col.references && !existingTables.some((t) => t.identifier === col.references)) {
-      throw new Error(`Column "${col.name}" references unknown table "${col.references}".`);
-    }
-  }
+  const normalizedColumns = spec.columns.map((col) =>
+    col.references
+      ? { ...col, referenceType: col.referenceType ?? resolveReferenceType(existingTables, col.references, col.name) }
+      : col
+  );
+  const normalizedSpec: TableSpec = { ...spec, columns: normalizedColumns };
 
   const withoutPlaceholder = contents.includes(renderBlankSchema()) ? contents.replace(renderBlankSchema(), "") : contents;
 
   const updated = editSource(path, withoutPlaceholder, (_project, sourceFile) => {
-    ensurePgCoreImport(sourceFile, requiredBuilders(spec));
-    appendStatements(sourceFile, renderTableBlock(spec));
+    ensurePgCoreImport(sourceFile, requiredBuilders(normalizedSpec));
+    appendStatements(sourceFile, renderTableBlock(normalizedSpec));
   });
 
   await writeFile(path, updated);
@@ -257,12 +270,12 @@ export async function addColumn(
   if (target.columns.some((c) => c.key === columnKey)) {
     throw new Error(`Column "${columnKey}" already exists on table "${target.identifier}".`);
   }
-  if (col.references && !existingTables.some((t) => t.identifier === col.references)) {
-    throw new Error(`Column "${col.name}" references unknown table "${col.references}".`);
-  }
+  const normalizedCol: ColumnSpec = col.references
+    ? { ...col, referenceType: col.referenceType ?? resolveReferenceType(existingTables, col.references, col.name) }
+    : col;
 
-  const builder = col.references ? "integer" : col.type;
-  const initializer = renderColumnExpression(col);
+  const builder = normalizedCol.references ? (normalizedCol.referenceType ?? "integer") : normalizedCol.type;
+  const initializer = renderColumnExpression(normalizedCol);
 
   const updated = editSource(path, contents, (_project, sourceFile) => {
     ensurePgCoreImport(sourceFile, new Set([builder]));

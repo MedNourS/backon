@@ -49,7 +49,22 @@ import {
   type OnDeleteAction,
   type TableSpec,
 } from "./templates/schema";
-import { runServerConfigTui } from "./tui";
+import { runServerConfigTui, type TuiPromptUI } from "./tui";
+
+const clackUI: TuiPromptUI = {
+  text: (opts) =>
+    p.text({
+      ...opts,
+      validate: opts.validate ? (value) => opts.validate!(value ?? "") : undefined,
+    }),
+  select: <T extends string>(opts: {
+    message: string;
+    options: { value: T; label: string; hint?: string }[];
+    initialValue?: T;
+  }) => p.select(opts as Parameters<typeof p.select>[0]) as Promise<T | symbol>,
+  confirm: (opts) => p.confirm(opts),
+  isCancel: (value): value is symbol => p.isCancel(value),
+};
 
 const ADD_ROUTE_SUBCOMMANDS = new Set(["add-route", "route"]);
 const REMOVE_ROUTE_SUBCOMMANDS = new Set(["remove-route", "rm-route"]);
@@ -187,14 +202,23 @@ async function runProjectOverview(): Promise<void> {
 // rather than silently no-opping.
 // ---------------------------------------------------------------------------
 
-async function ensureSchemaSupport(): Promise<boolean> {
+async function requireSchemaSupport(): Promise<void> {
   const status = await detectDbStatus();
-  if (status.driver === "neon" || status.driver === "postgres") return true;
-  p.log.error(
+  if (status.driver === "neon" || status.driver === "postgres") return;
+  throw new Error(
     `Schema management needs a "neon" or "postgres" db driver (src/config/db reports "${status.driver}") — ` +
       `SQLite and "none" use a different schema dialect (or none at all) and aren't supported here yet.`
   );
-  return false;
+}
+
+async function ensureSchemaSupport(): Promise<boolean> {
+  try {
+    await requireSchemaSupport();
+    return true;
+  } catch (err) {
+    p.log.error(err instanceof Error ? err.message : String(err));
+    return false;
+  }
 }
 
 async function readSchemaTables(): Promise<ParsedTable[]> {
@@ -208,20 +232,20 @@ async function readSchemaTables(): Promise<ParsedTable[]> {
 }
 
 /** Type-specific default prompt — returns pre-rendered modifier fragment, "" for none, or null on cancel. */
-async function promptDefaultExpr(type: ColumnType): Promise<string | null> {
+async function promptDefaultExpr(type: ColumnType, ui: TuiPromptUI = clackUI): Promise<string | null> {
   if (type === "serial") return "";
   if (type === "timestamp" || type === "date") {
-    const v = await p.confirm({ message: "Default to now()?", initialValue: false });
-    if (p.isCancel(v)) return null;
+    const v = await ui.confirm({ message: "Default to now()?", initialValue: false });
+    if (ui.isCancel(v)) return null;
     return v ? ".defaultNow()" : "";
   }
   if (type === "uuid") {
-    const v = await p.confirm({ message: "Default to a random UUID?", initialValue: false });
-    if (p.isCancel(v)) return null;
+    const v = await ui.confirm({ message: "Default to a random UUID?", initialValue: false });
+    if (ui.isCancel(v)) return null;
     return v ? ".defaultRandom()" : "";
   }
   if (type === "boolean") {
-    const v = await p.select({
+    const v = await ui.select({
       message: "Default value",
       options: [
         { value: "none", label: "None" },
@@ -230,11 +254,11 @@ async function promptDefaultExpr(type: ColumnType): Promise<string | null> {
       ],
       initialValue: "none",
     });
-    if (p.isCancel(v)) return null;
+    if (ui.isCancel(v)) return null;
     return v === "none" ? "" : `.default(${v})`;
   }
   if (type === "jsonb") {
-    const v = await p.select({
+    const v = await ui.select({
       message: "Default JSON value",
       options: [
         { value: "none", label: "None" },
@@ -243,25 +267,21 @@ async function promptDefaultExpr(type: ColumnType): Promise<string | null> {
       ],
       initialValue: "none",
     });
-    if (p.isCancel(v)) return null;
+    if (ui.isCancel(v)) return null;
     return v === "none" ? "" : `.default(${v})`;
   }
   // text / varchar / integer / numeric / real
   const isNumber = type === "integer" || type === "real";
-  const v = await p.text({
+  const v = await ui.text({
     message: "Default value (blank for none)",
     placeholder: isNumber ? "e.g. 0" : type === "numeric" ? "e.g. 0.00" : "e.g. pending",
+    validate: isNumber
+      ? (value) => (value && Number.isNaN(Number(value)) ? `"${value}" isn't a valid number.` : undefined)
+      : undefined,
   });
-  if (p.isCancel(v)) return null;
+  if (ui.isCancel(v)) return null;
   if (!v) return "";
-  if (isNumber) {
-    const n = Number(v);
-    if (Number.isNaN(n)) {
-      p.log.warn(`"${v}" isn't a number — skipping the default.`);
-      return "";
-    }
-    return `.default(${n})`;
-  }
+  if (isNumber) return `.default(${Number(v)})`;
   return `.default(${JSON.stringify(v)})`;
 }
 
@@ -269,23 +289,29 @@ async function promptDefaultExpr(type: ColumnType): Promise<string | null> {
 async function promptSingleColumn(
   name: string,
   existingTables: ParsedTable[],
-  defaultRequired = true
+  defaultRequired = true,
+  ui: TuiPromptUI = clackUI
 ): Promise<ColumnSpec | null> {
+  const refTables = existingTables.filter((t) => t.columns.some((c) => c.key === "id"));
   let references: string | undefined;
+  let referenceType: "integer" | "uuid" | undefined;
   let onDelete: OnDeleteAction | undefined;
-  if (existingTables.length > 0) {
-    const refChoice = await p.select({
+  if (refTables.length > 0) {
+    const refChoice = await ui.select({
       message: `Does "${name}" reference another table's id?`,
       options: [
         { value: "__none__", label: "No" },
-        ...existingTables.map((t) => ({ value: t.identifier, label: t.identifier })),
+        ...refTables.map((t) => ({ value: t.identifier, label: t.identifier })),
       ],
       initialValue: "__none__",
     });
-    if (p.isCancel(refChoice)) return null;
+    if (ui.isCancel(refChoice)) return null;
     if (refChoice !== "__none__") {
       references = refChoice;
-      const deleteChoice = await p.select({
+      const targetTable = refTables.find((t) => t.identifier === refChoice);
+      const idCol = targetTable?.columns.find((c) => c.key === "id");
+      referenceType = idCol?.type === "uuid" ? "uuid" : "integer";
+      const deleteChoice = await ui.select({
         message: "On referenced row delete",
         options: [
           { value: "__none__", label: "Default (no action)" },
@@ -293,24 +319,24 @@ async function promptSingleColumn(
         ],
         initialValue: "cascade",
       });
-      if (p.isCancel(deleteChoice)) return null;
+      if (ui.isCancel(deleteChoice)) return null;
       if (deleteChoice !== "__none__") onDelete = deleteChoice as OnDeleteAction;
     }
   }
 
-  let type: ColumnType = "integer";
+  let type: ColumnType = referenceType ?? "integer";
   let varcharLength: number | undefined;
   let defaultExpr = "";
   if (!references) {
-    const typeChoice = await p.select({
+    const typeChoice = await ui.select({
       message: "Column type",
       options: COLUMN_TYPES.map((t) => ({ value: t, label: t })),
     });
-    if (p.isCancel(typeChoice)) return null;
+    if (ui.isCancel(typeChoice)) return null;
     type = typeChoice;
 
     if (type === "varchar") {
-      const lenInput = await p.text({
+      const lenInput = await ui.text({
         message: "Max varchar length",
         initialValue: "255",
         validate: (value) => {
@@ -318,43 +344,48 @@ async function promptSingleColumn(
           return !value || !Number.isInteger(n) || n <= 0 ? "Enter a positive integer." : undefined;
         },
       });
-      if (p.isCancel(lenInput)) return null;
+      if (ui.isCancel(lenInput)) return null;
       varcharLength = Number(lenInput);
     }
 
-    const expr = await promptDefaultExpr(type);
+    const expr = await promptDefaultExpr(type, ui);
     if (expr === null) return null;
     defaultExpr = expr;
   }
 
-  const notNull = await p.confirm({ message: "Required (NOT NULL)?", initialValue: defaultRequired });
-  if (p.isCancel(notNull)) return null;
-  const unique = await p.confirm({ message: "Unique?", initialValue: false });
-  if (p.isCancel(unique)) return null;
+  const notNull = await ui.confirm({ message: "Required (NOT NULL)?", initialValue: defaultRequired });
+  if (ui.isCancel(notNull)) return null;
+  const unique = await ui.confirm({ message: "Unique?", initialValue: false });
+  if (ui.isCancel(unique)) return null;
 
-  return { name, type, notNull, unique, defaultExpr, varcharLength, references, onDelete };
+  return { name, type, notNull, unique, defaultExpr, varcharLength, references, referenceType, onDelete };
 }
 
 /** Full column-collection loop for one table — stops on a blank column name, propagates a cancel as `null`. */
-async function promptForColumns(existingTables: ParsedTable[], existingKeys: string[] = []): Promise<ColumnSpec[] | null> {
+async function promptForColumns(
+  existingTables: ParsedTable[],
+  existingKeys: string[] = [],
+  ui: TuiPromptUI = clackUI
+): Promise<ColumnSpec[] | null> {
   const columns: ColumnSpec[] = [];
-  p.log.step("Add columns one at a time. Leave the name blank to finish.");
   // eslint-disable-next-line no-constant-condition
   while (true) {
-    const nameProbe = await p.text({
-      message: columns.length === 0 ? "Column name" : "Another column? (blank to finish)",
+    const nameProbe = await ui.text({
+      message: columns.length === 0 ? "First column name (blank to finish)" : "Another column? (blank to finish)",
       placeholder: columns.length === 0 ? "e.g. email" : "",
+      validate: (value) => {
+        if (!value) return undefined;
+        const key = columnIdentifier(value);
+        if (existingKeys.includes(key) || columns.some((c) => columnIdentifier(c.name) === key)) {
+          return `"${key}" is already a column on this table.`;
+        }
+        return undefined;
+      },
     });
-    if (p.isCancel(nameProbe)) return null;
+    if (ui.isCancel(nameProbe)) return null;
     if (!nameProbe) break;
 
-    const key = columnIdentifier(nameProbe);
-    if (existingKeys.includes(key) || columns.some((c) => columnIdentifier(c.name) === key)) {
-      p.log.error(`"${key}" is already a column on this table.`);
-      continue;
-    }
-
-    const spec = await promptSingleColumn(nameProbe, existingTables);
+    const spec = await promptSingleColumn(nameProbe, existingTables, true, ui);
     if (spec === null) return null;
     columns.push(spec);
   }
@@ -363,16 +394,19 @@ async function promptForColumns(existingTables: ParsedTable[], existingKeys: str
 }
 
 /** Full table-collection flow: name, id primary key, timestamps preset, and columns. */
-async function collectTableSpec(existingTables: ParsedTable[], forcedName?: string): Promise<TableSpec | null> {
+async function collectTableSpec(
+  existingTables: ParsedTable[],
+  forcedName?: string,
+  ui: TuiPromptUI = clackUI
+): Promise<TableSpec | null> {
   let name = forcedName;
   if (name) {
     const id = tableIdentifier(name);
     if (existingTables.some((t) => t.identifier === id)) {
-      p.log.error(`"${id}" already exists.`);
-      return null;
+      throw new Error(`"${id}" already exists.`);
     }
   } else {
-    const answer = await p.text({
+    const answer = await ui.text({
       message: "New table name",
       placeholder: "e.g. users",
       validate: (value) => {
@@ -383,49 +417,52 @@ async function collectTableSpec(existingTables: ParsedTable[], forcedName?: stri
         return undefined;
       },
     });
-    if (p.isCancel(answer)) return null;
+    if (ui.isCancel(answer)) return null;
     name = answer;
   }
 
-  const includeId = await p.confirm({
+  const includeId = await ui.confirm({
     message: "Add an auto-increment id primary key column?",
     initialValue: true,
   });
-  if (p.isCancel(includeId)) return null;
+  if (ui.isCancel(includeId)) return null;
 
-  const includeTimestamps = await p.confirm({
+  const includeTimestamps = await ui.confirm({
     message: "Add createdAt / updatedAt timestamp columns?",
     initialValue: true,
   });
-  if (p.isCancel(includeTimestamps)) return null;
+  if (ui.isCancel(includeTimestamps)) return null;
 
-  const columns = await promptForColumns(existingTables, includeId ? ["id"] : []);
+  const columns = await promptForColumns(existingTables, includeId ? ["id"] : [], ui);
   if (columns === null) return null;
 
   return { name, includeId, includeTimestamps, columns };
 }
 
 /** Interactive wizard for a many-to-many junction table pairing two existing tables. */
-async function collectJunctionTableSpec(existingTables: ParsedTable[]): Promise<TableSpec | null> {
-  if (existingTables.length < 2) {
-    p.log.warn("Need at least 2 existing tables to create a many-to-many junction table.");
-    return null;
+async function collectJunctionTableSpec(
+  existingTables: ParsedTable[],
+  ui: TuiPromptUI = clackUI
+): Promise<TableSpec | null> {
+  const refTables = existingTables.filter((t) => t.columns.some((c) => c.key === "id"));
+  if (refTables.length < 2) {
+    throw new Error("Need at least 2 existing tables with an id column to create a junction table.");
   }
 
-  const leftTable = await p.select({
+  const leftTable = await ui.select({
     message: "First table",
-    options: existingTables.map((t) => ({ value: t.identifier, label: t.identifier })),
+    options: refTables.map((t) => ({ value: t.identifier, label: t.identifier })),
   });
-  if (p.isCancel(leftTable)) return null;
+  if (ui.isCancel(leftTable)) return null;
 
-  const rightTable = await p.select({
+  const rightTable = await ui.select({
     message: "Second table",
-    options: existingTables.map((t) => ({ value: t.identifier, label: t.identifier })),
+    options: refTables.map((t) => ({ value: t.identifier, label: t.identifier })),
   });
-  if (p.isCancel(rightTable)) return null;
+  if (ui.isCancel(rightTable)) return null;
 
   const defaultName = `${leftTable}_${rightTable}`;
-  const name = await p.text({
+  const name = await ui.text({
     message: "Junction table name",
     initialValue: defaultName,
     validate: (value) => {
@@ -436,33 +473,34 @@ async function collectJunctionTableSpec(existingTables: ParsedTable[]): Promise<
       return undefined;
     },
   });
-  if (p.isCancel(name)) return null;
+  if (ui.isCancel(name)) return null;
 
-  const onDelete = await p.select({
+  const onDelete = await ui.select({
     message: "Cascade behavior when either referenced row is deleted",
     options: ON_DELETE_ACTIONS.map((a) => ({ value: a, label: a })),
     initialValue: "cascade" as OnDeleteAction,
   });
-  if (p.isCancel(onDelete)) return null;
+  if (ui.isCancel(onDelete)) return null;
 
-  const includeTimestamps = await p.confirm({
+  const includeTimestamps = await ui.confirm({
     message: "Add createdAt / updatedAt timestamp columns?",
     initialValue: true,
   });
-  if (p.isCancel(includeTimestamps)) return null;
+  if (ui.isCancel(includeTimestamps)) return null;
 
-  const addExtra = await p.confirm({
+  const addExtra = await ui.confirm({
     message: "Add extra attributes to the junction table (e.g. role, quantity)?",
     initialValue: false,
   });
-  if (p.isCancel(addExtra)) return null;
+  if (ui.isCancel(addExtra)) return null;
 
   const baseSpec = buildJunctionTableSpec({ leftTable, rightTable, name, includeTimestamps, onDelete });
   let extraColumns: ColumnSpec[] = [];
   if (addExtra) {
     const cols = await promptForColumns(
       existingTables,
-      baseSpec.columns.map((c) => columnIdentifier(c.name))
+      baseSpec.columns.map((c) => columnIdentifier(c.name)),
+      ui
     );
     if (cols === null) return null;
     extraColumns = cols;
@@ -483,21 +521,22 @@ async function runAddTable(args: string[]): Promise<void> {
 
   // eslint-disable-next-line no-constant-condition
   while (true) {
-    const spec =
-      first && junctionFlag
-        ? await collectJunctionTableSpec(existingTables)
-        : await collectTableSpec(existingTables, first ? forcedName : undefined);
-    first = false;
-    if (!spec) {
-      p.cancel("Cancelled.");
-      return;
-    }
-
     try {
+      const spec =
+        first && junctionFlag
+          ? await collectJunctionTableSpec(existingTables)
+          : await collectTableSpec(existingTables, first ? forcedName : undefined);
+      first = false;
+      if (!spec) {
+        p.cancel("Cancelled.");
+        return;
+      }
+
       const { filePath, identifier } = await addTable(spec);
       p.log.success(`Added table "${identifier}" to ${filePath}. Run \`bun run db:generate\` to create a migration for it.`);
       existingTables = await readSchemaTables();
     } catch (err) {
+      first = false;
       p.log.error(err instanceof Error ? err.message : String(err));
     }
 
@@ -620,49 +659,39 @@ async function runRemoveTable(args: string[]): Promise<void> {
   p.outro("Done.");
 }
 
-/** server-config's single-shot version of runAddTable() — no internal "add another?" loop, since runServerConfig()'s own while loop already re-shows state and re-prompts after every action. */
-async function serverConfigAddTable(existingTables: ParsedTable[]): Promise<string | void> {
-  const spec = await collectTableSpec(existingTables);
-  if (!spec) {
-    p.cancel("Cancelled.");
-    return;
-  }
-  const { filePath, identifier } = await addTable(spec);
-  p.log.success(`Added table "${identifier}" to ${filePath}. Run \`bun run db:generate\` next.`);
-  return `Added table "${identifier}"`;
+/** server-config's single-shot version of runAddTable() — runs against any PromptUI (in-TUI modals or @clack/prompts). */
+async function serverConfigAddTable(existingTables: ParsedTable[], ui: TuiPromptUI = clackUI): Promise<string | void> {
+  const spec = await collectTableSpec(existingTables, undefined, ui);
+  if (!spec) return "Cancelled.";
+  const { identifier } = await addTable(spec);
+  return `Added table "${identifier}" (run \`bun run db:generate\` next)`;
 }
 
-async function serverConfigAddJunctionTable(existingTables: ParsedTable[]): Promise<string | void> {
-  const spec = await collectJunctionTableSpec(existingTables);
-  if (!spec) {
-    p.cancel("Cancelled.");
-    return;
-  }
-  const { filePath, identifier } = await addTable(spec);
-  p.log.success(`Added junction table "${identifier}" to ${filePath}. Run \`bun run db:generate\` next.`);
-  return `Added junction table "${identifier}"`;
+async function serverConfigAddJunctionTable(existingTables: ParsedTable[], ui: TuiPromptUI = clackUI): Promise<string | void> {
+  const spec = await collectJunctionTableSpec(existingTables, ui);
+  if (!spec) return "Cancelled.";
+  const { identifier } = await addTable(spec);
+  return `Added junction table "${identifier}" (run \`bun run db:generate\` next)`;
 }
 
-async function serverConfigAddColumn(existingTables: ParsedTable[], forcedTable?: ParsedTable): Promise<string | void> {
-  if (existingTables.length === 0) {
-    p.log.info("No tables yet — add a table first.");
-    return;
-  }
+async function serverConfigAddColumn(
+  existingTables: ParsedTable[],
+  forcedTable?: ParsedTable,
+  ui: TuiPromptUI = clackUI
+): Promise<string | void> {
+  if (existingTables.length === 0) return "No tables yet — add a table first.";
   let target = forcedTable;
   if (!target) {
-    const choice = await p.select({
+    const choice = await ui.select({
       message: "Add a column to which table?",
       options: existingTables.map((t) => ({ value: t.identifier, label: `${t.identifier} (${t.columns.length} columns)` })),
     });
-    if (p.isCancel(choice)) {
-      p.cancel("Cancelled.");
-      return;
-    }
+    if (ui.isCancel(choice)) return "Cancelled.";
     target = existingTables.find((t) => t.identifier === choice);
   }
   if (!target) return;
 
-  const colName = await p.text({
+  const colName = await ui.text({
     message: `New column name on "${target.identifier}"`,
     placeholder: "e.g. avatarUrl",
     validate: (value) => {
@@ -672,49 +701,36 @@ async function serverConfigAddColumn(existingTables: ParsedTable[], forcedTable?
       return undefined;
     },
   });
-  if (p.isCancel(colName)) {
-    p.cancel("Cancelled.");
-    return;
-  }
+  if (ui.isCancel(colName)) return "Cancelled.";
 
-  const spec = await promptSingleColumn(colName, existingTables);
-  if (!spec) {
-    p.cancel("Cancelled.");
-    return;
-  }
+  const spec = await promptSingleColumn(colName, existingTables, true, ui);
+  if (!spec) return "Cancelled.";
 
-  const { columnKey, filePath } = await addColumn(target.identifier, spec);
-  p.log.success(`Added column "${columnKey}" to "${target.identifier}" in ${filePath}.`);
+  const { columnKey } = await addColumn(target.identifier, spec);
   return `Added column "${target.identifier}.${columnKey}"`;
 }
 
-async function serverConfigRemoveTable(existingTables: ParsedTable[], forcedTable?: ParsedTable): Promise<string | void> {
-  if (existingTables.length === 0) {
-    p.log.info("No tables yet.");
-    return;
-  }
+async function serverConfigRemoveTable(
+  existingTables: ParsedTable[],
+  forcedTable?: ParsedTable,
+  ui: TuiPromptUI = clackUI
+): Promise<string | void> {
+  if (existingTables.length === 0) return "No tables yet.";
   let choice = forcedTable?.identifier;
   if (!choice) {
-    const picked = await p.select({
+    const picked = await ui.select({
       message: "Remove which table?",
       options: existingTables.map((t) => ({ value: t.identifier, label: `${t.identifier} (${t.columns.length} columns)` })),
     });
-    if (p.isCancel(picked)) {
-      p.cancel("Cancelled.");
-      return;
-    }
+    if (ui.isCancel(picked)) return "Cancelled.";
     choice = picked;
   }
-  const confirmed = await p.confirm({
-    message: `Remove table "${choice}" from schema.ts? Nothing is dropped from the actual database until you run a migration.`,
+  const confirmed = await ui.confirm({
+    message: `Remove table "${choice}" from schema.ts? Nothing is dropped from the database until you run a migration.`,
     initialValue: false,
   });
-  if (p.isCancel(confirmed) || !confirmed) {
-    p.cancel("Cancelled.");
-    return;
-  }
-  const { filePath } = await removeTable(choice);
-  p.log.success(`Removed "${choice}" from ${filePath}. Run \`bun run db:generate\` next.`);
+  if (ui.isCancel(confirmed) || !confirmed) return "Cancelled.";
+  await removeTable(choice);
   return `Removed table "${choice}"`;
 }
 
@@ -850,107 +866,102 @@ async function runAddMethod(): Promise<void> {
 // step's changes are immediately visible to the next one.
 // ---------------------------------------------------------------------------
 
-async function serverConfigAddEndpoint(): Promise<void> {
-  const name = await p.text({
+async function serverConfigAddEndpoint(ui: TuiPromptUI = clackUI): Promise<string> {
+  const name = await ui.text({
     message: "New endpoint name",
     placeholder: "e.g. users",
     validate: (value) => (!value ? "Required." : undefined),
   });
-  if (p.isCancel(name)) {
-    p.cancel("Cancelled.");
-    return;
-  }
-  const { route, filesWritten } = await addRoute(name);
-  p.log.success(`Added src/endpoints/${route} (${filesWritten.length} files, no methods yet).`);
+  if (ui.isCancel(name)) return "Cancelled.";
+  const { route } = await addRoute(name);
 
-  const scaffoldCrud = await p.confirm({
-    message: "Scaffold standard CRUD methods now (list, create, getById, update, remove)?",
+  const scaffoldCrud = await ui.confirm({
+    message: `Added /${route}. Scaffold standard CRUD methods (list, create, getById, update, remove)?`,
     initialValue: false,
   });
-  if (!p.isCancel(scaffoldCrud) && scaffoldCrud) {
-    logCrudResult(await addCrudMethods(route));
+  if (!ui.isCancel(scaffoldCrud) && scaffoldCrud) {
+    const result = await addCrudMethods(route);
+    return `Added /${route} with CRUD (${result.added.join(", ") || "none"})`;
   }
+  return `Added endpoint /${route}`;
 }
 
-async function serverConfigRemoveEndpoint(summaries: EndpointSummary[]): Promise<void> {
-  if (summaries.length === 0) {
-    p.log.info("No endpoints yet.");
-    return;
+async function serverConfigRemoveEndpoint(
+  summaries: EndpointSummary[],
+  forced?: EndpointSummary,
+  ui: TuiPromptUI = clackUI
+): Promise<string> {
+  if (summaries.length === 0) return "No endpoints yet.";
+  let route = forced?.route;
+  if (!route) {
+    const picked = await ui.select({
+      message: "Remove which endpoint?",
+      options: summaries.map((s) => ({ value: s.route, label: s.route })),
+    });
+    if (ui.isCancel(picked)) return "Cancelled.";
+    route = picked;
   }
-  const route = await p.select({
-    message: "Remove which endpoint?",
-    options: summaries.map((s) => ({ value: s.route, label: s.route })),
-  });
-  if (p.isCancel(route)) {
-    p.cancel("Cancelled.");
-    return;
-  }
-  const confirmed = await p.confirm({
+  const confirmed = await ui.confirm({
     message: `Remove src/endpoints/${route} and unmount it? This deletes the folder.`,
     initialValue: false,
   });
-  if (p.isCancel(confirmed) || !confirmed) {
-    p.cancel("Cancelled.");
-    return;
-  }
-  const { removedDir } = await removeRoute(route);
-  p.log.success(`Removed ${removedDir}.`);
+  if (ui.isCancel(confirmed) || !confirmed) return "Cancelled.";
+  await removeRoute(route);
+  return `Removed endpoint /${route}`;
 }
 
-async function serverConfigAddMethod(summaries: EndpointSummary[]): Promise<void> {
-  const routeChoice = await p.select({
+async function serverConfigAddMethod(
+  summaries: EndpointSummary[],
+  preferred?: EndpointSummary,
+  ui: TuiPromptUI = clackUI
+): Promise<string> {
+  const routeChoice = await ui.select({
     message: "Add a method to which endpoint?",
+    initialValue: preferred?.route ?? summaries[0]?.route ?? "__new__",
     options: [
       ...summaries.map((s) => ({ value: s.route, label: s.route })),
       { value: "__new__", label: "+ New blank endpoint" },
     ],
   });
-  if (p.isCancel(routeChoice)) {
-    p.cancel("Cancelled.");
-    return;
-  }
+  if (ui.isCancel(routeChoice)) return "Cancelled.";
 
   let route = routeChoice;
   let existingMethods = summaries.find((s) => s.route === route)?.methods ?? [];
   if (route === "__new__") {
-    const name = await p.text({
+    const name = await ui.text({
       message: "New endpoint name",
       placeholder: "e.g. users",
       validate: (value) => (!value ? "Required." : undefined),
     });
-    if (p.isCancel(name)) {
-      p.cancel("Cancelled.");
-      return;
-    }
+    if (ui.isCancel(name)) return "Cancelled.";
     const added = await addRoute(name);
     route = added.route;
     existingMethods = [];
-    p.log.success(`Added blank endpoint src/endpoints/${route}`);
   }
 
-  const verb = await p.select({
+  const verb = await ui.select({
     message: "HTTP method",
     options: HTTP_VERBS.map((v) => ({ value: v, label: v.toUpperCase() })),
   });
-  if (p.isCancel(verb)) {
-    p.cancel("Cancelled.");
-    return;
-  }
+  if (ui.isCancel(verb)) return "Cancelled.";
 
   const defaultPath = verb === "get" || verb === "post" ? "/" : "/:id";
-  const path = await p.text({
+  const path = await ui.text({
     message: "Path (relative to this endpoint's mount)",
     placeholder: defaultPath,
     initialValue: defaultPath,
-    validate: (value) => (!value?.startsWith("/") ? 'Must start with "/".' : undefined),
+    validate: (value) => {
+      if (!value?.startsWith("/")) return 'Must start with "/".';
+      if (existingMethods.some((m) => m.verb === verb && m.path === value)) {
+        return `${verb.toUpperCase()} ${value} is already mounted on /${route}.`;
+      }
+      return undefined;
+    },
   });
-  if (p.isCancel(path)) {
-    p.cancel("Cancelled.");
-    return;
-  }
+  if (ui.isCancel(path)) return "Cancelled.";
 
   const defaultName = suggestMethodName(verb, path);
-  const name = await p.text({
+  const name = await ui.text({
     message: "Name (controller export + service function)",
     placeholder: defaultName,
     initialValue: defaultName,
@@ -960,62 +971,54 @@ async function serverConfigAddMethod(summaries: EndpointSummary[]): Promise<void
       return undefined;
     },
   });
-  if (p.isCancel(name)) {
-    p.cancel("Cancelled.");
-    return;
-  }
+  if (ui.isCancel(name)) return "Cancelled.";
 
   let needsBody = false;
   if (verb === "post" || verb === "put" || verb === "patch") {
-    const answer = await p.confirm({ message: "Validate a request body?", initialValue: true });
-    if (p.isCancel(answer)) {
-      p.cancel("Cancelled.");
-      return;
-    }
+    const answer = await ui.confirm({ message: "Validate a request body?", initialValue: true });
+    if (ui.isCancel(answer)) return "Cancelled.";
     needsBody = answer;
   }
 
-  const needsQuery = await p.confirm({ message: "Validate query params?", initialValue: false });
-  if (p.isCancel(needsQuery)) {
-    p.cancel("Cancelled.");
-    return;
-  }
+  const needsQuery = await ui.confirm({ message: "Validate query params?", initialValue: false });
+  if (ui.isCancel(needsQuery)) return "Cancelled.";
 
   const spec: MethodSpec = { verb, path, name, needsBody, needsQuery };
-  const { filesWritten } = await addMethod(route, spec);
-  p.log.success(`Added ${verb.toUpperCase()} ${path} → ${name} in src/endpoints/${route} (${filesWritten.length} files)`);
+  await addMethod(route, spec);
+  return `Added ${verb.toUpperCase()} /${route}${path === "/" ? "" : path} → ${name}()`;
 }
 
 /** Endpoints with at least one method — remove/modify both operate on an existing method, so an endpoint with none isn't a valid choice for either. */
-async function selectEndpointWithMethods(summaries: EndpointSummary[], message: string): Promise<EndpointSummary | null> {
+async function selectEndpointWithMethods(
+  summaries: EndpointSummary[],
+  message: string,
+  preferred?: EndpointSummary,
+  ui: TuiPromptUI = clackUI
+): Promise<EndpointSummary | null> {
   const withMethods = summaries.filter((s) => s.methods.length > 0);
-  if (withMethods.length === 0) {
-    p.log.info("No methods yet — add one first.");
-    return null;
-  }
-  const route = await p.select({
+  if (withMethods.length === 0) return null;
+  if (preferred && preferred.methods.length > 0) return preferred;
+  const route = await ui.select({
     message,
     options: withMethods.map((s) => ({ value: s.route, label: s.route })),
   });
-  if (p.isCancel(route)) {
-    p.cancel("Cancelled.");
-    return null;
-  }
+  if (ui.isCancel(route)) return null;
   return withMethods.find((s) => s.route === route) ?? null;
 }
 
-async function selectMethod(endpoint: EndpointSummary, message: string): Promise<EndpointMethod | null> {
-  const choice = await p.select({
+async function selectMethod(
+  endpoint: EndpointSummary,
+  message: string,
+  ui: TuiPromptUI = clackUI
+): Promise<EndpointMethod | null> {
+  const choice = await ui.select({
     message,
     options: endpoint.methods.map((m) => ({
       value: `${m.verb}:${m.path}`,
       label: `${m.verb.toUpperCase()} ${m.path} → ${m.name}`,
     })),
   });
-  if (p.isCancel(choice)) {
-    p.cancel("Cancelled.");
-    return null;
-  }
+  if (ui.isCancel(choice)) return null;
   // Split on the FIRST colon only — a path itself can contain no colons
   // outside of :param segments, but this keeps the parse correct even if
   // that ever changes, since verb never contains one.
@@ -1023,56 +1026,63 @@ async function selectMethod(endpoint: EndpointSummary, message: string): Promise
   return endpoint.methods.find((m) => m.verb === verb && m.path === path) ?? null;
 }
 
-async function serverConfigRemoveMethod(summaries: EndpointSummary[]): Promise<void> {
-  const endpoint = await selectEndpointWithMethods(summaries, "Remove a method from which endpoint?");
-  if (!endpoint) return;
-  const method = await selectMethod(endpoint, "Remove which method?");
-  if (!method) return;
+async function serverConfigRemoveMethod(
+  summaries: EndpointSummary[],
+  preferred?: EndpointSummary,
+  ui: TuiPromptUI = clackUI
+): Promise<string> {
+  if (!summaries.some((s) => s.methods.length > 0)) return "No methods yet — add one first.";
+  const endpoint = await selectEndpointWithMethods(summaries, "Remove a method from which endpoint?", preferred, ui);
+  if (!endpoint) return "Cancelled.";
+  const method = await selectMethod(endpoint, `Remove which method from /${endpoint.route}?`, ui);
+  if (!method) return "Cancelled.";
 
-  const confirmed = await p.confirm({
+  const confirmed = await ui.confirm({
     message: `Remove ${method.verb.toUpperCase()} ${method.path} (${method.name}) from ${endpoint.route}?`,
     initialValue: false,
   });
-  if (p.isCancel(confirmed) || !confirmed) {
-    p.cancel("Cancelled.");
-    return;
-  }
+  if (ui.isCancel(confirmed) || !confirmed) return "Cancelled.";
 
   const { removed } = await removeMethod(endpoint.route, method.verb, method.path);
-  p.log.success(`Removed ${removed.verb.toUpperCase()} ${removed.path} (${removed.name}) from src/endpoints/${endpoint.route}.`);
+  return `Removed ${removed.verb.toUpperCase()} ${removed.path} (${removed.name})`;
 }
 
 /** Edits a method's verb/path/name/validation in place: a checked removeMethod() + addMethod() pair, not a separate codegen path. */
-async function serverConfigModifyMethod(summaries: EndpointSummary[]): Promise<void> {
-  const endpoint = await selectEndpointWithMethods(summaries, "Modify a method on which endpoint?");
-  if (!endpoint) return;
-  const old = await selectMethod(endpoint, "Modify which method?");
-  if (!old) return;
+async function serverConfigModifyMethod(
+  summaries: EndpointSummary[],
+  preferred?: EndpointSummary,
+  ui: TuiPromptUI = clackUI
+): Promise<string> {
+  if (!summaries.some((s) => s.methods.length > 0)) return "No methods yet — add one first.";
+  const endpoint = await selectEndpointWithMethods(summaries, "Modify a method on which endpoint?", preferred, ui);
+  if (!endpoint) return "Cancelled.";
+  const old = await selectMethod(endpoint, `Modify which method on /${endpoint.route}?`, ui);
+  if (!old) return "Cancelled.";
 
   const { needsBody: oldNeedsBody, needsQuery: oldNeedsQuery } = await detectMethodValidation(endpoint.route, old.name);
   const others = endpoint.methods.filter((m) => m !== old);
 
-  const verb = await p.select({
+  const verb = await ui.select({
     message: "HTTP method",
     initialValue: old.verb,
     options: HTTP_VERBS.map((v) => ({ value: v, label: v.toUpperCase() })),
   });
-  if (p.isCancel(verb)) {
-    p.cancel("Cancelled.");
-    return;
-  }
+  if (ui.isCancel(verb)) return "Cancelled.";
 
-  const path = await p.text({
+  const path = await ui.text({
     message: "Path (relative to this endpoint's mount)",
     initialValue: old.path,
-    validate: (value) => (!value?.startsWith("/") ? 'Must start with "/".' : undefined),
+    validate: (value) => {
+      if (!value?.startsWith("/")) return 'Must start with "/".';
+      if (others.some((m) => m.verb === verb && m.path === value)) {
+        return `${verb.toUpperCase()} ${value} is already used by another method on this endpoint.`;
+      }
+      return undefined;
+    },
   });
-  if (p.isCancel(path)) {
-    p.cancel("Cancelled.");
-    return;
-  }
+  if (ui.isCancel(path)) return "Cancelled.";
 
-  const name = await p.text({
+  const name = await ui.text({
     message: "Name (controller export + service function)",
     initialValue: old.name,
     validate: (value) => {
@@ -1081,39 +1091,27 @@ async function serverConfigModifyMethod(summaries: EndpointSummary[]): Promise<v
       return undefined;
     },
   });
-  if (p.isCancel(name)) {
-    p.cancel("Cancelled.");
-    return;
-  }
-
-  // Checked before anything on disk changes — removeMethod() below is only
-  // safe to run once we know addMethod() won't then fail on a collision.
-  if (others.some((m) => m.verb === verb && m.path === path)) {
-    p.log.error(`${verb.toUpperCase()} ${path} is already used by another method on this endpoint.`);
-    return;
-  }
+  if (ui.isCancel(name)) return "Cancelled.";
 
   let needsBody = false;
   if (verb === "post" || verb === "put" || verb === "patch") {
-    const answer = await p.confirm({ message: "Validate a request body?", initialValue: oldNeedsBody });
-    if (p.isCancel(answer)) {
-      p.cancel("Cancelled.");
-      return;
-    }
+    const answer = await ui.confirm({ message: "Validate a request body?", initialValue: oldNeedsBody });
+    if (ui.isCancel(answer)) return "Cancelled.";
     needsBody = answer;
   }
 
-  const needsQuery = await p.confirm({ message: "Validate query params?", initialValue: oldNeedsQuery });
-  if (p.isCancel(needsQuery)) {
-    p.cancel("Cancelled.");
-    return;
-  }
+  const needsQuery = await ui.confirm({ message: "Validate query params?", initialValue: oldNeedsQuery });
+  if (ui.isCancel(needsQuery)) return "Cancelled.";
+
+  const proceed = await ui.confirm({
+    message: `Apply changes to ${old.verb.toUpperCase()} ${old.path} (${old.name})? This regenerates its controller/service stubs.`,
+    initialValue: true,
+  });
+  if (ui.isCancel(proceed) || !proceed) return "Cancelled.";
 
   await removeMethod(endpoint.route, old.verb, old.path);
-  const { filesWritten } = await addMethod(endpoint.route, { verb, path, name, needsBody, needsQuery });
-  p.log.success(
-    `Updated src/endpoints/${endpoint.route}: ${old.verb.toUpperCase()} ${old.path} → ${verb.toUpperCase()} ${path} (${name}), ${filesWritten.length} files touched.`
-  );
+  await addMethod(endpoint.route, { verb, path, name, needsBody, needsQuery });
+  return `Updated ${old.verb.toUpperCase()} ${old.path} → ${verb.toUpperCase()} ${path} (${name})`;
 }
 
 async function runServerConfig(): Promise<void> {
@@ -1139,48 +1137,31 @@ async function runServerConfig(): Promise<void> {
           issues: doctor.issues,
         };
       },
-      addEndpoint: async () => {
-        await serverConfigAddEndpoint();
+      addEndpoint: (ui) => serverConfigAddEndpoint(ui),
+      removeEndpoint: async (ep, ui) => serverConfigRemoveEndpoint(await listEndpointsWithMethods(), ep, ui),
+      addCrud: async (ep, ui) => {
+        if (!ep) return serverConfigAddEndpoint(ui);
+        const result = await addCrudMethods(ep.route);
+        return `Added CRUD to /${result.route}: ${result.added.join(", ") || "already present"}`;
       },
-      removeEndpoint: async (ep) => {
-        const summaries = await listEndpointsWithMethods();
-        if (ep) {
-          const confirmed = await p.confirm({
-            message: `Remove src/endpoints/${ep.route} and unmount it? This deletes the folder.`,
-            initialValue: false,
-          });
-          if (!p.isCancel(confirmed) && confirmed) await removeRoute(ep.route);
-        } else {
-          await serverConfigRemoveEndpoint(summaries);
-        }
+      addMethod: async (ep, ui) => serverConfigAddMethod(await listEndpointsWithMethods(), ep, ui),
+      modifyMethod: async (ep, ui) => serverConfigModifyMethod(await listEndpointsWithMethods(), ep, ui),
+      removeMethod: async (ep, ui) => serverConfigRemoveMethod(await listEndpointsWithMethods(), ep, ui),
+      addTable: async (tables, ui) => {
+        await requireSchemaSupport();
+        return serverConfigAddTable(tables, ui);
       },
-      addCrud: async (ep) => {
-        if (!ep) {
-          await serverConfigAddEndpoint();
-          return;
-        }
-        logCrudResult(await addCrudMethods(ep.route));
+      addJunctionTable: async (tables, ui) => {
+        await requireSchemaSupport();
+        return serverConfigAddJunctionTable(tables, ui);
       },
-      addMethod: async () => {
-        await serverConfigAddMethod(await listEndpointsWithMethods());
+      addColumn: async (tbl, tables, ui) => {
+        await requireSchemaSupport();
+        return serverConfigAddColumn(tables, tbl, ui);
       },
-      modifyMethod: async () => {
-        await serverConfigModifyMethod(await listEndpointsWithMethods());
-      },
-      removeMethod: async () => {
-        await serverConfigRemoveMethod(await listEndpointsWithMethods());
-      },
-      addTable: async (tables) => {
-        if (await ensureSchemaSupport()) await serverConfigAddTable(tables);
-      },
-      addJunctionTable: async (tables) => {
-        if (await ensureSchemaSupport()) await serverConfigAddJunctionTable(tables);
-      },
-      addColumn: async (tbl, tables) => {
-        if (await ensureSchemaSupport()) await serverConfigAddColumn(tables, tbl);
-      },
-      removeTable: async (tbl, tables) => {
-        if (await ensureSchemaSupport()) await serverConfigRemoveTable(tables, tbl);
+      removeTable: async (tbl, tables, ui) => {
+        await requireSchemaSupport();
+        return serverConfigRemoveTable(tables, tbl, ui);
       },
       generateClient: async () => {
         const { root, ext } = await detectProject();
@@ -1230,35 +1211,37 @@ async function runServerConfig(): Promise<void> {
     if (p.isCancel(action) || action === "exit") break;
 
     try {
+      let result: string | void = undefined;
       switch (action) {
         case "add-endpoint":
-          await serverConfigAddEndpoint();
+          result = await serverConfigAddEndpoint(clackUI);
           break;
         case "remove-endpoint":
-          await serverConfigRemoveEndpoint(summaries);
+          result = await serverConfigRemoveEndpoint(summaries, undefined, clackUI);
           break;
         case "add-method":
-          await serverConfigAddMethod(summaries);
+          result = await serverConfigAddMethod(summaries, undefined, clackUI);
           break;
         case "remove-method":
-          await serverConfigRemoveMethod(summaries);
+          result = await serverConfigRemoveMethod(summaries, undefined, clackUI);
           break;
         case "modify-method":
-          await serverConfigModifyMethod(summaries);
+          result = await serverConfigModifyMethod(summaries, undefined, clackUI);
           break;
         case "add-table":
-          if (await ensureSchemaSupport()) await serverConfigAddTable(await readSchemaTables());
+          if (await ensureSchemaSupport()) result = await serverConfigAddTable(await readSchemaTables(), clackUI);
           break;
         case "add-junction":
-          if (await ensureSchemaSupport()) await serverConfigAddJunctionTable(await readSchemaTables());
+          if (await ensureSchemaSupport()) result = await serverConfigAddJunctionTable(await readSchemaTables(), clackUI);
           break;
         case "add-column":
-          if (await ensureSchemaSupport()) await serverConfigAddColumn(await readSchemaTables());
+          if (await ensureSchemaSupport()) result = await serverConfigAddColumn(await readSchemaTables(), undefined, clackUI);
           break;
         case "remove-table":
-          if (await ensureSchemaSupport()) await serverConfigRemoveTable(await readSchemaTables());
+          if (await ensureSchemaSupport()) result = await serverConfigRemoveTable(await readSchemaTables(), undefined, clackUI);
           break;
       }
+      if (result) p.log.info(result);
     } catch (err) {
       p.log.error(err instanceof Error ? err.message : String(err));
     }

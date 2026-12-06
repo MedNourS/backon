@@ -55,7 +55,17 @@ export function defineRoute<B = undefined, Q = undefined, P = undefined>(
     if (schema.body) {
       const contentLength = c.req.header("content-length");
       const hasBody = c.req.raw.body !== null && contentLength !== "0";
-      const raw = hasBody ? await c.req.json().catch(() => ({})) : {};
+      let raw: unknown = {};
+      if (hasBody) {
+        const text = await c.req.text();
+        if (text.length > 0) {
+          try {
+            raw = JSON.parse(text);
+          } catch {
+            throw new AppError(400, "invalid_body", "Invalid JSON request body");
+          }
+        }
+      }
       const parsed = schema.body.safeParse(raw);
       if (!parsed.success) {
         throw new AppError(400, "invalid_body", "Request body failed validation", z.flattenError(parsed.error));

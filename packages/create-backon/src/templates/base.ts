@@ -78,7 +78,7 @@ export const app = createApp();
 app.use(exampleMiddleware);
 app.use("/", endpoints);
 
-serveApiDocs(app, "/docs", { title: "${projectName}" });
+serveApiDocs(app, "/docs", { title: ${JSON.stringify(projectName)} });
 ${defaultExport}`;
   }
   return `${detectionImport}import { createApp, serveApiDocs } from "@mednours/backon";
@@ -90,7 +90,7 @@ export const app = createApp();
 app.use("*", exampleMiddleware);
 app.route("/", endpoints);
 
-serveApiDocs(app, "/docs", { title: "${projectName}" });
+serveApiDocs(app, "/docs", { title: ${JSON.stringify(projectName)} });
 ${defaultExport}`;
 }
 
@@ -254,9 +254,9 @@ export function renderGenerateDocsScript(projectName: string, framework: Framewo
 import { generateOpenApiSpec, apiReferenceHtmlInline } from "${backonImport}";
 import { app } from "../src/app";
 
-const spec = generateOpenApiSpec(app, { title: "${projectName}", version: "0.1.0" });
+const spec = generateOpenApiSpec(app, { title: ${JSON.stringify(projectName)}, version: "0.1.0" });
 writeFileSync("openapi.json", JSON.stringify(spec, null, 2));
-writeFileSync("docs.html", apiReferenceHtmlInline(spec, "${projectName}"));
+writeFileSync("docs.html", apiReferenceHtmlInline(spec, ${JSON.stringify(projectName)}));
 
 console.log("Wrote openapi.json and docs.html");
 `;
@@ -371,8 +371,8 @@ for (const route of routes) {
     verb: m[1],
     path: m[2],
     name: m[3],
-    needsBody: controllerContents.includes(m[3] + "BodySchema"),
-    needsQuery: controllerContents.includes(m[3] + "QuerySchema"),
+    needsBody: new RegExp("export\\\\s+const\\\\s+" + m[3] + "BodySchema\\\\b").test(controllerContents),
+    needsQuery: new RegExp("export\\\\s+const\\\\s+" + m[3] + "QuerySchema\\\\b").test(controllerContents),
   }));
   if (methods.length > 0) groups.push({ route, methods });
 }
@@ -403,13 +403,20 @@ const helperLines = [
   'const BASE_URL = (typeof process !== "undefined" && process.env.API_BASE_URL) || "";',
   "",
   TYPED ? "async function request<T>(path: string, init?: RequestInit): Promise<T> {" : "async function request(path, init) {",
+  "  const headers = {",
+  '    ...(init && init.body !== undefined ? { "Content-Type": "application/json" } : {}),',
+  "    ...(init && init.headers ? init.headers : {}),",
+  "  };",
   "  const res = await fetch(BASE_URL + path, {",
   "    ...init,",
-  '    headers: { "Content-Type": "application/json", ...(init && init.headers ? init.headers : {}) },',
+  "    headers,",
   "  });",
   "  if (!res.ok) {",
   TYPED ? "    const errBody: any = await res.json().catch(() => undefined);" : "    const errBody = await res.json().catch(() => undefined);",
   '    throw new Error((errBody && errBody.error && errBody.error.message) || ("Request to " + path + " failed with " + res.status));',
+  "  }",
+  '  if (res.status === 204 || res.headers.get("content-length") === "0") {',
+  TYPED ? "    return undefined as T;" : "    return undefined;",
   "  }",
   TYPED ? "  return res.json() as Promise<T>;" : "  return res.json();",
   "}",

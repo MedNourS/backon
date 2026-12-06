@@ -29,9 +29,11 @@ export function generateOpenApiSpec(app: Express, options: OpenApiOptions = {}):
  *   serveApiDocs(app, "/docs", { title: "My API" });
  */
 export function serveApiDocs(app: Express, path = "/docs", options: OpenApiOptions = {}): void {
-  const specPath = `${path}/openapi.json`;
+  const basePath = path === "/" ? "" : path.replace(/\/+$/, "");
+  const docPath = basePath || "/";
+  const specPath = `${basePath}/openapi.json`;
   const spec = generateOpenApiSpec(app, options);
   const html = apiReferenceHtmlInline(spec, options.title);
   app.get(specPath, (_req, res) => res.json(spec));
-  app.get(path, (_req, res) => res.type("html").send(html));
+  app.get(docPath, (_req, res) => res.type("html").send(html));
 }

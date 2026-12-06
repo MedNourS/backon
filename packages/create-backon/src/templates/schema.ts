@@ -42,6 +42,8 @@ export interface ColumnSpec {
    * column is rendered as `integer(...).references(() => X.id)`.
    */
   references?: string;
+  /** Column type matching the referenced table's primary key (`"integer"` for serial/int, `"uuid"` for uuid). Defaults to `"integer"`. */
+  referenceType?: "integer" | "uuid";
   /** Optional foreign-key referential action (`onDelete`). */
   onDelete?: OnDeleteAction;
 }
@@ -124,7 +126,7 @@ export function requiredBuilders(table: TableSpec): Set<string> {
   if (table.includeTimestamps) builders.add("timestamp");
   if (table.compositePrimaryKey?.length) builders.add("primaryKey");
   for (const col of table.columns) {
-    builders.add(col.references ? "integer" : col.type);
+    builders.add(col.references ? (col.referenceType ?? "integer") : col.type);
   }
   return builders;
 }
@@ -135,7 +137,8 @@ export function renderColumnExpression(col: ColumnSpec): string {
   let expr: string;
   if (col.references) {
     const refOpts = col.onDelete ? `, { onDelete: "${col.onDelete}" }` : "";
-    expr = `integer("${sqlName}").references(() => ${col.references}.id${refOpts})`;
+    const fkBuilder = col.referenceType ?? "integer";
+    expr = `${fkBuilder}("${sqlName}").references(() => ${col.references}.id${refOpts})`;
   } else if (col.type === "varchar") {
     const length = col.varcharLength ?? 255;
     expr = `varchar("${sqlName}", { length: ${length} })`;

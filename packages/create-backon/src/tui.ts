@@ -23,18 +23,68 @@ export interface TuiState {
   statusMessage?: string;
 }
 
+export interface SelectOption<T extends string = string> {
+  value: T;
+  label: string;
+  hint?: string;
+}
+
+export const TUI_CANCEL: unique symbol = Symbol("tui-cancel");
+
+/** Prompt interface implemented by both the in-TUI modal engine and the non-TTY @clack/prompts fallback. */
+export interface TuiPromptUI {
+  text(opts: {
+    message: string;
+    placeholder?: string;
+    initialValue?: string;
+    validate?: (value: string) => string | undefined;
+  }): Promise<string | symbol>;
+  select<T extends string>(opts: {
+    message: string;
+    options: SelectOption<T>[];
+    initialValue?: T;
+  }): Promise<T | symbol>;
+  confirm(opts: { message: string; initialValue?: boolean }): Promise<boolean | symbol>;
+  isCancel(value: unknown): value is symbol;
+}
+
+export type TuiModalState =
+  | {
+      kind: "text";
+      message: string;
+      placeholder?: string;
+      value: string;
+      cursor: number;
+      error?: string;
+    }
+  | {
+      kind: "select";
+      message: string;
+      options: SelectOption<string>[];
+      selectedIndex: number;
+    }
+  | {
+      kind: "confirm";
+      message: string;
+      value: boolean;
+    }
+  | {
+      kind: "error";
+      message: string;
+    };
+
 export interface TuiActions {
   loadSnapshot: () => Promise<TuiSnapshot>;
-  addEndpoint: () => Promise<void>;
-  removeEndpoint: (endpoint: EndpointSummary | undefined) => Promise<void>;
-  addCrud: (endpoint: EndpointSummary | undefined) => Promise<void>;
-  addMethod: (endpoint: EndpointSummary | undefined) => Promise<void>;
-  modifyMethod: (endpoint: EndpointSummary | undefined) => Promise<void>;
-  removeMethod: (endpoint: EndpointSummary | undefined) => Promise<void>;
-  addTable: (tables: ParsedTable[]) => Promise<void>;
-  addJunctionTable: (tables: ParsedTable[]) => Promise<void>;
-  addColumn: (table: ParsedTable | undefined, tables: ParsedTable[]) => Promise<void>;
-  removeTable: (table: ParsedTable | undefined, tables: ParsedTable[]) => Promise<void>;
+  addEndpoint: (ui: TuiPromptUI) => Promise<string | void>;
+  removeEndpoint: (endpoint: EndpointSummary | undefined, ui: TuiPromptUI) => Promise<string | void>;
+  addCrud: (endpoint: EndpointSummary | undefined, ui: TuiPromptUI) => Promise<string | void>;
+  addMethod: (endpoint: EndpointSummary | undefined, ui: TuiPromptUI) => Promise<string | void>;
+  modifyMethod: (endpoint: EndpointSummary | undefined, ui: TuiPromptUI) => Promise<string | void>;
+  removeMethod: (endpoint: EndpointSummary | undefined, ui: TuiPromptUI) => Promise<string | void>;
+  addTable: (tables: ParsedTable[], ui: TuiPromptUI) => Promise<string | void>;
+  addJunctionTable: (tables: ParsedTable[], ui: TuiPromptUI) => Promise<string | void>;
+  addColumn: (table: ParsedTable | undefined, tables: ParsedTable[], ui: TuiPromptUI) => Promise<string | void>;
+  removeTable: (table: ParsedTable | undefined, tables: ParsedTable[], ui: TuiPromptUI) => Promise<string | void>;
   generateClient: () => Promise<string>;
   generateDocs: () => Promise<string>;
 }
@@ -59,6 +109,26 @@ function padOrTruncate(text: string, width: number): string {
   if (len < width) return text + " ".repeat(width - len);
   const plain = text.replace(ANSI_REGEX, "");
   return width <= 1 ? plain.slice(0, width) : plain.slice(0, width - 1) + "…";
+}
+
+function wrapText(text: string, width: number): string[] {
+  if (width <= 4) return [text.slice(0, Math.max(1, width))];
+  const out: string[] = [];
+  for (const rawLine of text.split("\n")) {
+    let remaining = rawLine.trim();
+    if (!remaining) {
+      out.push("");
+      continue;
+    }
+    while (remaining.length > width) {
+      let splitAt = remaining.lastIndexOf(" ", width);
+      if (splitAt <= 0) splitAt = width;
+      out.push(remaining.slice(0, splitAt));
+      remaining = remaining.slice(splitAt).trimStart();
+    }
+    if (remaining) out.push(remaining);
+  }
+  return out.length > 0 ? out : [""];
 }
 
 function verbBadge(verb: string): string {
@@ -90,8 +160,102 @@ export function nextTab(current: TuiTab, delta: 1 | -1): TuiTab {
   return TABS[(idx + delta + TABS.length) % TABS.length]!;
 }
 
-/** Pure renderer producing a complete terminal frame for testing and live drawing. */
-export function renderTuiFrame(snapshot: TuiSnapshot, rawState: TuiState, width = 96, height = 26): string {
+function renderModalBox(modal: TuiModalState, maxWidth: number, maxHeight: number): string[] {
+  const boxWidth = Math.max(40, Math.min(68, maxWidth));
+  const innerWidth = boxWidth - 4;
+  const borderColor = modal.kind === "error" ? ANSI_RED : ANSI_CYAN;
+  const titleLabel = modal.kind === "error" ? " Error " : " server-config ";
+  const topDashes = Math.max(0, boxWidth - 2 - titleLabel.length - 1);
+  const topBorder = `${borderColor}┌─${ANSI_BOLD}${titleLabel}${ANSI_RESET}${borderColor}${"─".repeat(topDashes)}┐${ANSI_RESET}`;
+  const bottomBorder = `${borderColor}└${"─".repeat(boxWidth - 2)}┘${ANSI_RESET}`;
+
+  const boxRow = (content: string) =>
+    `${borderColor}│${ANSI_RESET} ${padOrTruncate(content, innerWidth)} ${borderColor}│${ANSI_RESET}`;
+
+  const contentLines: string[] = [];
+
+  if (modal.kind === "text") {
+    for (const line of wrapText(modal.message, innerWidth)) {
+      contentLines.push(`${ANSI_BOLD}${line}${ANSI_RESET}`);
+    }
+    contentLines.push("");
+    const shown = modal.value
+      ? modal.value.slice(0, modal.cursor) + "█" + modal.value.slice(modal.cursor)
+      : `█${ANSI_DIM}${modal.placeholder ?? ""}${ANSI_RESET}`;
+    contentLines.push(`${ANSI_CYAN}>${ANSI_RESET} ${shown}`);
+    if (modal.error) {
+      contentLines.push("");
+      for (const errLine of wrapText(modal.error, innerWidth)) {
+        contentLines.push(`${ANSI_RED}${errLine}${ANSI_RESET}`);
+      }
+    }
+    contentLines.push("");
+    contentLines.push(`${ANSI_DIM}Enter Submit  ·  Esc Cancel${ANSI_RESET}`);
+  } else if (modal.kind === "select") {
+    for (const line of wrapText(modal.message, innerWidth)) {
+      contentLines.push(`${ANSI_BOLD}${line}${ANSI_RESET}`);
+    }
+    contentLines.push("");
+    const maxVisible = Math.max(4, maxHeight - contentLines.length - 5);
+    const total = modal.options.length;
+    const start = Math.max(0, Math.min(modal.selectedIndex - Math.floor(maxVisible / 2), total - maxVisible));
+    const end = Math.min(total, start + maxVisible);
+    if (start > 0) contentLines.push(`${ANSI_DIM}  ↑ (${start} more)${ANSI_RESET}`);
+    for (let i = start; i < end; i++) {
+      const opt = modal.options[i]!;
+      const active = i === modal.selectedIndex;
+      const prefix = active ? `${ANSI_CYAN}▸${ANSI_RESET} ` : "  ";
+      const hint = opt.hint ? ` ${ANSI_DIM}(${opt.hint})${ANSI_RESET}` : "";
+      const text = `${prefix}${active ? ANSI_BOLD : ""}${opt.label}${ANSI_RESET}${hint}`;
+      contentLines.push(text);
+    }
+    if (end < total) contentLines.push(`${ANSI_DIM}  ↓ (${total - end} more)${ANSI_RESET}`);
+    contentLines.push("");
+    contentLines.push(`${ANSI_DIM}↑/↓ Move  ·  Enter Select  ·  Esc Cancel${ANSI_RESET}`);
+  } else if (modal.kind === "confirm") {
+    for (const line of wrapText(modal.message, innerWidth)) {
+      contentLines.push(`${ANSI_BOLD}${line}${ANSI_RESET}`);
+    }
+    contentLines.push("");
+    const yesBtn = modal.value ? `${ANSI_INVERSE}${ANSI_BOLD} Yes ${ANSI_RESET}` : `${ANSI_DIM} Yes ${ANSI_RESET}`;
+    const noBtn = !modal.value ? `${ANSI_INVERSE}${ANSI_BOLD} No ${ANSI_RESET}` : `${ANSI_DIM} No ${ANSI_RESET}`;
+    contentLines.push(`${yesBtn}   ${noBtn}`);
+    contentLines.push("");
+    contentLines.push(`${ANSI_DIM}←/→/Tab Toggle  ·  y/n  ·  Enter Confirm  ·  Esc Cancel${ANSI_RESET}`);
+  } else {
+    for (const line of wrapText(modal.message, innerWidth)) {
+      contentLines.push(`${ANSI_RED}${line}${ANSI_RESET}`);
+    }
+    contentLines.push("");
+    contentLines.push(`${ANSI_DIM}Press any key to continue...${ANSI_RESET}`);
+  }
+
+  return [topBorder, ...contentLines.map(boxRow), bottomBorder];
+}
+
+function overlayModal(frameLines: string[], modal: TuiModalState, cols: number, rows: number): string[] {
+  const boxLines = renderModalBox(modal, cols - 4, rows - 4);
+  const boxWidth = visibleLength(boxLines[0]!);
+  const startRow = Math.max(2, Math.floor((rows - boxLines.length) / 2));
+  const leftPad = Math.max(0, Math.floor((cols - boxWidth) / 2));
+  const result = frameLines.slice();
+  for (let i = 0; i < boxLines.length; i++) {
+    const targetRow = startRow + i;
+    if (targetRow >= 0 && targetRow < result.length) {
+      result[targetRow] = `${" ".repeat(leftPad)}${boxLines[i]}`;
+    }
+  }
+  return result;
+}
+
+/** Pure renderer producing a complete terminal frame (plus optional in-TUI modal overlay). */
+export function renderTuiFrame(
+  snapshot: TuiSnapshot,
+  rawState: TuiState,
+  width = 96,
+  height = 26,
+  modal?: TuiModalState | null
+): string {
   const state = clampSelection(snapshot, rawState);
   const cols = Math.max(60, width);
   const rows = Math.max(16, height);
@@ -210,10 +374,22 @@ export function renderTuiFrame(snapshot: TuiSnapshot, rawState: TuiState, width 
         ? "[a] Add table  [m] Junction (M:N)  [c] Add column  [d] Remove table"
         : "[g] Generate client  [o] Generate docs  [r] Re-run doctor";
 
-  const statusLine = state.statusMessage ? `${ANSI_CYAN}${state.statusMessage}${ANSI_RESET}` : `${ANSI_DIM}↑/↓ Move  Tab/1-3 Switch  r Refresh  q Quit${ANSI_RESET}`;
-  const footer = `${ANSI_DIM}${shortcuts}${ANSI_RESET}\n${statusLine}`;
+  const statusLine = state.statusMessage
+    ? `${ANSI_CYAN}${state.statusMessage}${ANSI_RESET}`
+    : `${ANSI_DIM}↑/↓ Move  Tab/1-3 Switch  r Refresh  q Quit${ANSI_RESET}`;
 
-  return [padOrTruncate(header, cols), padOrTruncate(tabBar, cols), rule, ...body, rule, footer].join("\n");
+  const frameLines = [
+    padOrTruncate(header, cols),
+    padOrTruncate(tabBar, cols),
+    rule,
+    ...body,
+    rule,
+    padOrTruncate(`${ANSI_DIM}${shortcuts}${ANSI_RESET}`, cols),
+    padOrTruncate(statusLine, cols),
+  ];
+
+  const finalLines = modal ? overlayModal(frameLines, modal, cols, rows) : frameLines;
+  return finalLines.join("\n");
 }
 
 /** The two streams the TUI reads from and draws to. Injectable so key handling can be tested without a real terminal. */
@@ -230,22 +406,7 @@ function exitAltScreen(out: NodeJS.WriteStream): void {
   out.write("\x1b[?25h\x1b[?1049l");
 }
 
-async function waitForAnyKey({ stdin, stdout }: TuiIO): Promise<void> {
-  stdout.write(`\n${ANSI_DIM}Press any key to return to server-config...${ANSI_RESET}`);
-  await new Promise<void>((resolve) => {
-    const wasRaw = stdin.isRaw;
-    stdin.setRawMode(true);
-    stdin.resume();
-    const onData = () => {
-      stdin.removeListener("data", onData);
-      if (!wasRaw) stdin.setRawMode(false);
-      resolve();
-    };
-    stdin.once("data", onData);
-  });
-}
-
-/** Runs an interactive full-screen keyboard TUI around server-config actions. */
+/** Runs an interactive full-screen keyboard TUI with all prompts rendered as in-TUI modals. */
 export async function runServerConfigTui(
   actions: TuiActions,
   io: TuiIO = { stdin: process.stdin, stdout: process.stdout }
@@ -257,42 +418,183 @@ export async function runServerConfigTui(
   emitKeypressEvents(stdin);
   enterAltScreen(stdout);
 
+  let activeModal: TuiModalState | null = null;
+  let onModalKey: ((str: string, key: Key) => void) | null = null;
+  let busy = false;
+
   const draw = () => {
     const width = stdout.columns || 96;
     const height = stdout.rows || 26;
-    stdout.write("\x1b[H\x1b[2J" + renderTuiFrame(snapshot, state, width, height));
+    stdout.write("\x1b[H\x1b[2J" + renderTuiFrame(snapshot, state, width, height, activeModal));
   };
 
-  // While an action runs, @clack/prompts owns the keyboard. This TUI's own
-  // keypress listener stays attached the whole time (every listener gets
-  // every keystroke), so without this flag each key typed into a prompt was
-  // also read as a TUI shortcut: "q" or Esc quit the TUI mid-prompt, "a"
-  // opened a second prompt on top of the first, and arrows moved the
-  // selection behind it.
-  let busy = false;
+  const tuiPrompt: TuiPromptUI = {
+    isCancel: (value): value is symbol => value === TUI_CANCEL,
+    text: (opts) =>
+      new Promise<string | symbol>((resolve) => {
+        const initial = opts.initialValue ?? "";
+        const modal: Extract<TuiModalState, { kind: "text" }> = {
+          kind: "text",
+          message: opts.message,
+          placeholder: opts.placeholder,
+          value: initial,
+          cursor: initial.length,
+        };
+        activeModal = modal;
+        onModalKey = (str, key) => {
+          if (key.name === "escape" || (key.ctrl && key.name === "c")) {
+            activeModal = null;
+            onModalKey = null;
+            resolve(TUI_CANCEL);
+            return;
+          }
+          if (key.name === "return" || key.name === "enter") {
+            const err = opts.validate?.(modal.value);
+            if (err) {
+              modal.error = err;
+              draw();
+              return;
+            }
+            activeModal = null;
+            onModalKey = null;
+            resolve(modal.value);
+            return;
+          }
+          if (key.name === "backspace") {
+            if (modal.cursor > 0) {
+              modal.value = modal.value.slice(0, modal.cursor - 1) + modal.value.slice(modal.cursor);
+              modal.cursor--;
+              modal.error = undefined;
+            }
+          } else if (key.name === "delete") {
+            if (modal.cursor < modal.value.length) {
+              modal.value = modal.value.slice(0, modal.cursor) + modal.value.slice(modal.cursor + 1);
+              modal.error = undefined;
+            }
+          } else if (key.name === "left") {
+            modal.cursor = Math.max(0, modal.cursor - 1);
+          } else if (key.name === "right") {
+            modal.cursor = Math.min(modal.value.length, modal.cursor + 1);
+          } else if (key.name === "home") {
+            modal.cursor = 0;
+          } else if (key.name === "end") {
+            modal.cursor = modal.value.length;
+          } else if (str && !key.ctrl && !key.meta && str >= " ") {
+            modal.value = modal.value.slice(0, modal.cursor) + str + modal.value.slice(modal.cursor);
+            modal.cursor += str.length;
+            modal.error = undefined;
+          }
+          draw();
+        };
+        draw();
+      }),
+    select: <T extends string>(opts: { message: string; options: SelectOption<T>[]; initialValue?: T }) =>
+      new Promise<T | symbol>((resolve) => {
+        if (opts.options.length === 0) {
+          resolve(TUI_CANCEL);
+          return;
+        }
+        const initialIdx = opts.initialValue ? Math.max(0, opts.options.findIndex((o) => o.value === opts.initialValue)) : 0;
+        const modal: Extract<TuiModalState, { kind: "select" }> = {
+          kind: "select",
+          message: opts.message,
+          options: opts.options,
+          selectedIndex: initialIdx,
+        };
+        activeModal = modal;
+        onModalKey = (str, key) => {
+          if (key.name === "escape" || (key.ctrl && key.name === "c")) {
+            activeModal = null;
+            onModalKey = null;
+            resolve(TUI_CANCEL);
+            return;
+          }
+          if (key.name === "return" || key.name === "enter") {
+            const chosen = opts.options[modal.selectedIndex]!;
+            activeModal = null;
+            onModalKey = null;
+            resolve(chosen.value);
+            return;
+          }
+          if (key.name === "up" || str === "k") {
+            modal.selectedIndex = (modal.selectedIndex - 1 + opts.options.length) % opts.options.length;
+          } else if (key.name === "down" || str === "j") {
+            modal.selectedIndex = (modal.selectedIndex + 1) % opts.options.length;
+          }
+          draw();
+        };
+        draw();
+      }),
+    confirm: (opts) =>
+      new Promise<boolean | symbol>((resolve) => {
+        const modal: Extract<TuiModalState, { kind: "confirm" }> = {
+          kind: "confirm",
+          message: opts.message,
+          value: opts.initialValue ?? false,
+        };
+        activeModal = modal;
+        onModalKey = (str, key) => {
+          if (key.name === "escape" || (key.ctrl && key.name === "c")) {
+            activeModal = null;
+            onModalKey = null;
+            resolve(TUI_CANCEL);
+            return;
+          }
+          if (key.name === "return" || key.name === "enter") {
+            const val = modal.value;
+            activeModal = null;
+            onModalKey = null;
+            resolve(val);
+            return;
+          }
+          if (str === "y" || str === "Y") {
+            activeModal = null;
+            onModalKey = null;
+            resolve(true);
+            return;
+          }
+          if (str === "n" || str === "N") {
+            activeModal = null;
+            onModalKey = null;
+            resolve(false);
+            return;
+          }
+          if (key.name === "left" || key.name === "right" || key.name === "tab" || str === "h" || str === "l") {
+            modal.value = !modal.value;
+          }
+          draw();
+        };
+        draw();
+      }),
+  };
 
-  const runInteractive = async (fn: () => Promise<string | void>) => {
+  const showErrorModal = (message: string) =>
+    new Promise<void>((resolve) => {
+      activeModal = { kind: "error", message };
+      onModalKey = () => {
+        activeModal = null;
+        onModalKey = null;
+        resolve();
+      };
+      draw();
+    });
+
+  const runAction = async (fn: (ui: TuiPromptUI) => Promise<string | void>) => {
+    if (busy) return;
     busy = true;
-    stdin.setRawMode(false);
-    exitAltScreen(stdout);
     try {
-      const msg = await fn();
+      const msg = await fn(tuiPrompt);
       snapshot = await actions.loadSnapshot();
       state = clampSelection(snapshot, { ...state, statusMessage: msg || undefined });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      // Printed here, on the normal screen: the status line only exists
-      // inside the alt screen, so without this the user is asked to press a
-      // key to continue without ever seeing what went wrong.
-      stdout.write(`\n${ANSI_RED}Error: ${message}${ANSI_RESET}\n`);
       state = { ...state, statusMessage: `Error: ${message}` };
-      await waitForAnyKey(io);
+      await showErrorModal(`Error: ${message}`);
     } finally {
-      enterAltScreen(stdout);
-      stdin.setRawMode(true);
-      stdin.resume();
-      draw();
+      activeModal = null;
+      onModalKey = null;
       busy = false;
+      draw();
     }
   };
 
@@ -302,17 +604,19 @@ export async function runServerConfigTui(
     draw();
 
     await new Promise<void>((resolve) => {
-      // A resize mid-prompt must not paint the TUI frame over the prompt.
-      const onResize = () => {
-        if (!busy) draw();
-      };
+      const onResize = () => draw();
       const cleanup = () => {
         stdin.removeListener("keypress", onKeypress);
         stdout.removeListener("resize", onResize);
       };
 
       const onKeypress = async (str: string, key: Key) => {
+        if (onModalKey) {
+          onModalKey(str, key);
+          return;
+        }
         if (busy) return;
+
         if ((key.ctrl && key.name === "c") || key.name === "escape" || str === "q") {
           cleanup();
           resolve();
@@ -331,25 +635,28 @@ export async function runServerConfigTui(
         } else if (key.name === "down" || str === "j") {
           state = clampSelection(snapshot, { ...state, selectedIndex: state.selectedIndex + 1 });
         } else if (str === "r") {
-          snapshot = await actions.loadSnapshot();
-          state = clampSelection(snapshot, { ...state, statusMessage: "Refreshed." });
+          await runAction(async () => "Refreshed.");
+          return;
         } else if (state.tab === "endpoints") {
           const current = snapshot.endpoints[state.selectedIndex];
-          if (str === "a") await runInteractive(() => actions.addEndpoint());
-          else if (str === "d") await runInteractive(() => actions.removeEndpoint(current));
-          else if (str === "c") await runInteractive(() => actions.addCrud(current));
-          else if (str === "n") await runInteractive(() => actions.addMethod(current));
-          else if (str === "m") await runInteractive(() => actions.modifyMethod(current));
-          else if (str === "x") await runInteractive(() => actions.removeMethod(current));
+          if (str === "a") await runAction((ui) => actions.addEndpoint(ui));
+          else if (str === "d") await runAction((ui) => actions.removeEndpoint(current, ui));
+          else if (str === "c") await runAction((ui) => actions.addCrud(current, ui));
+          else if (str === "n") await runAction((ui) => actions.addMethod(current, ui));
+          else if (str === "m") await runAction((ui) => actions.modifyMethod(current, ui));
+          else if (str === "x") await runAction((ui) => actions.removeMethod(current, ui));
+          return;
         } else if (state.tab === "tables") {
           const current = snapshot.tables[state.selectedIndex];
-          if (str === "a") await runInteractive(() => actions.addTable(snapshot.tables));
-          else if (str === "m") await runInteractive(() => actions.addJunctionTable(snapshot.tables));
-          else if (str === "c") await runInteractive(() => actions.addColumn(current, snapshot.tables));
-          else if (str === "d") await runInteractive(() => actions.removeTable(current, snapshot.tables));
+          if (str === "a") await runAction((ui) => actions.addTable(snapshot.tables, ui));
+          else if (str === "m") await runAction((ui) => actions.addJunctionTable(snapshot.tables, ui));
+          else if (str === "c") await runAction((ui) => actions.addColumn(current, snapshot.tables, ui));
+          else if (str === "d") await runAction((ui) => actions.removeTable(current, snapshot.tables, ui));
+          return;
         } else if (state.tab === "doctor") {
-          if (str === "g") await runInteractive(() => actions.generateClient());
-          else if (str === "o") await runInteractive(() => actions.generateDocs());
+          if (str === "g") await runAction(() => actions.generateClient());
+          else if (str === "o") await runAction(() => actions.generateDocs());
+          return;
         }
 
         draw();

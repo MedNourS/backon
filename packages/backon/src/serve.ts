@@ -4,8 +4,48 @@ import type { Env } from "./types";
 
 /** The bits of Bun's/`@hono/node-server`'s return value shutdown actually needs — not either library's real type, just the overlap. */
 interface StoppableServer {
-  stop?: () => void;
+  stop?: (closeActiveConnections?: boolean) => void | Promise<void>;
   close?: (callback?: (err?: Error) => void) => void;
+  port?: number;
+  address?: () => { port?: number } | string | null;
+}
+
+function resolveBoundPort(server: StoppableServer, fallback: number): number {
+  if (typeof server.port === "number") return server.port;
+  const addr = server.address?.();
+  if (addr && typeof addr === "object" && typeof addr.port === "number") return addr.port;
+  return fallback;
+}
+
+/** Stops accepting new connections and waits for in-flight requests to complete. */
+export async function closeServerGracefully(server: StoppableServer): Promise<void> {
+  if (server.stop) {
+    await server.stop(false);
+    return;
+  }
+  if (server.close) {
+    await new Promise<void>((resolve) => {
+      server.close!(() => resolve());
+    });
+  }
+}
+
+/**
+ * Creates a signal-safe shutdown handler that stops accepting new connections,
+ * waits for in-flight requests to finish, and then invokes `exit(0)`.
+ */
+export function createShutdownHandler(
+  server: StoppableServer,
+  exit: (code: number) => void = (code) => process.exit(code)
+): (signal: string) => Promise<void> {
+  let shuttingDown = false;
+  return async (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    logger.info({ signal }, "shutting down");
+    await closeServerGracefully(server);
+    exit(0);
+  };
 }
 
 /**
@@ -34,23 +74,15 @@ export async function serve(app: Hono<Env>, port: number = Number(process.env.PO
   const isBun = typeof Bun !== "undefined";
   const server: StoppableServer = isBun ? await serveOnBun(app, port) : await serveOnNode(app, port);
 
-  logger.info({ port, runtime: isBun ? "bun" : "node" }, "backon app listening");
+  const boundPort = resolveBoundPort(server, port);
+  logger.info({ port: boundPort, runtime: isBun ? "bun" : "node" }, "backon app listening");
 
-  let shuttingDown = false;
-  const shutdown = (signal: string) => {
-    if (shuttingDown) return;
-    shuttingDown = true;
-    logger.info({ signal }, "shutting down");
-    // Bun.serve()'s stop() and @hono/node-server's close() are both
-    // "stop accepting new connections, let in-flight ones finish" — same
-    // intent, different method name depending which one is present.
-    server.stop?.();
-    server.close?.();
-    process.exit(0);
-  };
+  const shutdown = createShutdownHandler(server);
+  const onSigterm = () => void shutdown("SIGTERM");
+  const onSigint = () => void shutdown("SIGINT");
 
-  process.on("SIGTERM", () => shutdown("SIGTERM"));
-  process.on("SIGINT", () => shutdown("SIGINT"));
+  process.once("SIGTERM", onSigterm);
+  process.once("SIGINT", onSigint);
 
   return server;
 }

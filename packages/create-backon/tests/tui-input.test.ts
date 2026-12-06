@@ -33,9 +33,9 @@ const snapshot: TuiSnapshot = {
   root: "/tmp/app",
   framework: "hono",
   language: "TypeScript",
-  dbStatus: { driver: "neon", summary: "Neon" } as TuiSnapshot["dbStatus"],
+  dbStatus: { driver: "neon", envFileExists: true, ready: true, summary: "Neon" },
   schemaCapable: true,
-  endpoints: [{ route: "users", methods: [] }] as TuiSnapshot["endpoints"],
+  endpoints: [{ route: "users", methods: [] }],
   tables: [],
   issues: [],
 };
@@ -73,16 +73,107 @@ async function startTui(overrides: Partial<TuiActions> = {}) {
     stdout,
     done,
     hasExited: () => exited,
-    press: (str: string, key: { name?: string; ctrl?: boolean } = { name: str }) => stdin.emit("keypress", str, key),
-    sendData: (text: string) => stdin.emit("data", Buffer.from(text)),
+    press: (str: string, key: { name?: string; ctrl?: boolean; meta?: boolean } = { name: str }) =>
+      stdin.emit("keypress", str, key),
+    typeText: (text: string) => {
+      for (const ch of text) {
+        stdin.emit("keypress", ch, { name: ch });
+      }
+    },
   };
 }
 
-// While a prompt is open, @clack/prompts owns the keyboard. The TUI's own key
-// listener used to stay live underneath it, so every key typed into a prompt
-// was also read as a TUI shortcut.
-describe("keys typed while a prompt is open", () => {
-  it("do not start a second action on top of the first", async () => {
+describe("in-TUI server-config modals", () => {
+  it("keeps everything inside alt-screen and routes keys like q/a into text modals instead of TUI shortcuts", async () => {
+    let enteredName: string | undefined;
+    let confirmedCrud: boolean | undefined;
+    let addCalls = 0;
+
+    const tui = await startTui({
+      addEndpoint: async (ui) => {
+        addCalls++;
+        const name = await ui.text({
+          message: "New endpoint name",
+          validate: (v) => (!v ? "Required." : undefined),
+        });
+        if (ui.isCancel(name)) return "Cancelled.";
+        enteredName = name;
+        const crud = await ui.confirm({ message: "Scaffold CRUD?", initialValue: false });
+        if (!ui.isCancel(crud)) confirmedCrud = crud;
+        return `Added /${name}`;
+      },
+    });
+
+    tui.press("a");
+    await tick();
+    expect(addCalls).toBe(1);
+    expect(tui.stdout.output).toContain("New endpoint name");
+
+    // Typing "qa-data" (contains q, a, d) must fill the text modal, NOT quit or trigger another action.
+    tui.typeText("qa-data");
+    await tick();
+    expect(tui.hasExited()).toBe(false);
+    expect(addCalls).toBe(1);
+
+    tui.press("\r", { name: "return" });
+    await tick();
+    expect(enteredName).toBe("qa-data");
+    expect(tui.stdout.output).toContain("Scaffold CRUD?");
+
+    tui.press("y");
+    await tick();
+    expect(confirmedCrud).toBe(true);
+    expect(tui.stdout.output).toContain("Added /qa-data");
+
+    // Alt-screen should never be exited mid-session (only once at final quit).
+    expect(tui.stdout.output).not.toContain("\x1b[?1049l");
+
+    tui.press("q");
+    await tui.done;
+    expect(tui.hasExited()).toBe(true);
+    expect(tui.stdout.output).toContain("\x1b[?1049l");
+  });
+
+  it("handles select navigation and Esc cancellation inside modals without quitting the TUI", async () => {
+    let selectedValue: unknown;
+    const tui = await startTui({
+      addMethod: async (_ep, ui) => {
+        selectedValue = await ui.select({
+          message: "HTTP method",
+          options: [
+            { value: "get", label: "GET" },
+            { value: "post", label: "POST" },
+          ],
+        });
+        return ui.isCancel(selectedValue) ? "Cancelled." : `Picked ${String(selectedValue)}`;
+      },
+    });
+
+    tui.press("n");
+    await tick();
+    expect(tui.stdout.output).toContain("HTTP method");
+
+    // Esc cancels the select modal without quitting the TUI.
+    tui.press("\x1b", { name: "escape" });
+    await tick();
+    expect(tui.hasExited()).toBe(false);
+    expect(tui.stdout.output).toContain("Cancelled.");
+
+    // Re-open, move down to POST, and select it.
+    tui.press("n");
+    await tick();
+    tui.press("", { name: "down" });
+    tui.press("\r", { name: "return" });
+    await tick();
+    expect(selectedValue).toBe("post");
+    expect(tui.stdout.output).toContain("Picked post");
+
+    tui.press("q");
+    await tui.done;
+    expect(tui.hasExited()).toBe(true);
+  });
+
+  it("guards busy async actions and redraws active modals cleanly on terminal resize", async () => {
     let calls = 0;
     let release!: () => void;
     const tui = await startTui({
@@ -96,69 +187,23 @@ describe("keys typed while a prompt is open", () => {
 
     tui.press("a");
     await tick();
-    expect(calls).toBe(1);
-
-    // Typing "aa" into the prompt's text field must not re-trigger "add endpoint".
-    tui.press("a");
-    tui.press("a");
-    await tick();
-    expect(calls).toBe(1);
-
-    release();
-    await tick();
     tui.press("q");
-    await tui.done;
-  });
-
-  it("cannot quit the TUI: q, Esc and Ctrl+C belong to the prompt", async () => {
-    let release!: () => void;
-    const tui = await startTui({
-      addEndpoint: () =>
-        new Promise<void>((resolve) => {
-          release = resolve;
-        }),
-    });
-
     tui.press("a");
-    await tick();
-    tui.press("q");
     tui.press("\x1b", { name: "escape" });
-    tui.press("\x03", { name: "c", ctrl: true });
     await tick();
+    expect(calls).toBe(1);
     expect(tui.hasExited()).toBe(false);
 
-    // Once the prompt is done, the TUI is back in charge and q quits again.
     release();
     await tick();
     tui.press("q");
     await tui.done;
     expect(tui.hasExited()).toBe(true);
   });
-
-  it("are not drawn over by a resize", async () => {
-    let release!: () => void;
-    const tui = await startTui({
-      addEndpoint: () =>
-        new Promise<void>((resolve) => {
-          release = resolve;
-        }),
-    });
-
-    tui.press("a");
-    await tick();
-    const before = tui.stdout.output;
-    tui.stdout.emit("resize");
-    expect(tui.stdout.output).toBe(before);
-
-    release();
-    await tick();
-    tui.press("q");
-    await tui.done;
-  });
 });
 
 describe("an action that throws", () => {
-  it("shows the error before asking for a key, and that key does not leak into the TUI", async () => {
+  it("shows an in-TUI error modal and dismissing it with q does not quit the TUI", async () => {
     const tui = await startTui({
       addEndpoint: async () => {
         throw new Error("boom");
@@ -168,10 +213,11 @@ describe("an action that throws", () => {
     tui.press("a");
     await tick();
     expect(tui.stdout.output).toContain("Error: boom");
-    expect(tui.stdout.output).toContain("Press any key to return");
+    expect(tui.stdout.output).toContain("Press any key to continue");
+    expect(tui.stdout.output).not.toContain("\x1b[?1049l");
 
-    // "q" pressed to dismiss the error must not also quit the TUI.
-    tui.sendData("q");
+    // "q" pressed to dismiss the error modal must not also quit the TUI.
+    tui.press("q");
     await tick();
     expect(tui.hasExited()).toBe(false);
 

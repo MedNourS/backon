@@ -113,7 +113,16 @@ export async function runPrompts(): Promise<Answers> {
     });
     if (p.isCancel(name)) bail();
     if (!name) break;
-    routes.push(toKebabCase(name));
+    const kebab = toKebabCase(name);
+    if (!kebab) {
+      p.log.warn("Route name can't be empty.");
+      continue;
+    }
+    if (routes.includes(kebab)) {
+      p.log.warn(`"${kebab}" was already added — skipping duplicate.`);
+      continue;
+    }
+    routes.push(kebab);
   }
 
   p.outro(`Scaffolding ${projectName}...`);

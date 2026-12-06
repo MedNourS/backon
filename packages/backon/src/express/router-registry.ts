@@ -57,8 +57,12 @@ export function trackRoutes<T extends object>(target: T): T & TrackedRouter {
   if (typeof originalUse === "function") {
     const boundUse = originalUse.bind(tracked);
     (tracked as Record<string, unknown>).use = (...args: unknown[]) => {
-      if (typeof args[0] === "string" && isTracked(args[1])) {
-        tracked.__backonEntries.push({ type: "mount", prefix: args[0], target: args[1] });
+      const prefix = typeof args[0] === "string" ? args[0] : "";
+      const candidates = typeof args[0] === "string" ? args.slice(1) : args;
+      for (const candidate of candidates) {
+        if (isTracked(candidate)) {
+          tracked.__backonEntries.push({ type: "mount", prefix, target: candidate });
+        }
       }
       return boundUse(...args);
     };

@@ -21,13 +21,30 @@ export interface RateLimitCheckResult {
   retryAfterMs: number;
 }
 
+const DEFAULT_MAX_KEYS = 10_000;
+
+/** Extracts the leftmost non-empty client IP from proxy headers, ignoring blank values. */
+export function extractForwardedIp(
+  forwardedFor: string | undefined,
+  realIp: string | undefined
+): string | undefined {
+  const firstForwarded = forwardedFor
+    ?.split(",")
+    .map((part) => part.trim())
+    .find((part) => part.length > 0);
+  if (firstForwarded) return firstForwarded;
+  const trimmedRealIp = realIp?.trim();
+  return trimmedRealIp || undefined;
+}
+
 export class RateLimiter {
   private readonly buckets = new Map<string, Bucket>();
   private checksSinceSweep = 0;
 
   constructor(
     private readonly windowMs: number,
-    private readonly max: number
+    private readonly max: number,
+    private readonly maxKeys: number = DEFAULT_MAX_KEYS
   ) {}
 
   check(key: string, now: number = Date.now()): RateLimitCheckResult {
@@ -35,6 +52,14 @@ export class RateLimiter {
 
     let bucket = this.buckets.get(key);
     if (!bucket || bucket.resetAt <= now) {
+      if (!bucket && this.buckets.size >= this.maxKeys) {
+        this.sweepExpired(now);
+        // If still at capacity after sweeping expired entries, evict the oldest key to keep memory bounded.
+        if (this.buckets.size >= this.maxKeys) {
+          const oldestKey = this.buckets.keys().next().value;
+          if (oldestKey !== undefined) this.buckets.delete(oldestKey);
+        }
+      }
       bucket = { count: 0, resetAt: now + this.windowMs };
       this.buckets.set(key, bucket);
     }
@@ -52,7 +77,10 @@ export class RateLimiter {
     this.checksSinceSweep += 1;
     if (this.checksSinceSweep < 1000) return;
     this.checksSinceSweep = 0;
+    this.sweepExpired(now);
+  }
 
+  private sweepExpired(now: number): void {
     for (const [key, bucket] of this.buckets) {
       if (bucket.resetAt <= now) this.buckets.delete(key);
     }

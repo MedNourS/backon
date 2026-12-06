@@ -24,7 +24,7 @@ const DEFAULT_BODY_LIMIT_BYTES = 1024 * 1024; // 1mb
 function resolveAllowedOrigins(options: CreateAppOptions): string[] {
   if (options.allowedOrigins) return options.allowedOrigins;
   const fromEnv = process.env.ALLOWED_ORIGINS;
-  return fromEnv ? fromEnv.split(",").map((origin) => origin.trim()) : [];
+  return fromEnv ? fromEnv.split(",").map((origin) => origin.trim()).filter(Boolean) : [];
 }
 
 /**
@@ -84,7 +84,12 @@ export function createApp(options: CreateAppOptions = {}): Express {
  * 500 without leaking internals.
  */
 export function attachErrorHandler(app: Express): void {
-  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+  app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
+    if (res.headersSent) {
+      next(err);
+      return;
+    }
+
     if (err instanceof AppError) {
       logger.warn(
         { requestId: res.locals.requestId, code: err.code, details: err.details },
@@ -96,11 +101,14 @@ export function attachErrorHandler(app: Express): void {
       return;
     }
 
-    const status =
-      (err as { status?: number; statusCode?: number } | undefined)?.status ??
-      (err as { statusCode?: number } | undefined)?.statusCode;
+    const errObj = err as { status?: number; statusCode?: number; type?: string } | undefined;
+    const status = errObj?.status ?? errObj?.statusCode;
     if (status === 413) {
       res.status(413).json({ error: { code: "payload_too_large", message: "Request body too large" } });
+      return;
+    }
+    if (status === 400 && errObj?.type === "entity.parse.failed") {
+      res.status(400).json({ error: { code: "invalid_body", message: "Invalid JSON request body" } });
       return;
     }
 
