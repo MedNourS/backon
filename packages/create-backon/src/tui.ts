@@ -216,73 +216,103 @@ export function renderTuiFrame(snapshot: TuiSnapshot, rawState: TuiState, width 
   return [padOrTruncate(header, cols), padOrTruncate(tabBar, cols), rule, ...body, rule, footer].join("\n");
 }
 
-function enterAltScreen(): void {
-  process.stdout.write("\x1b[?1049h\x1b[?25l");
+/** The two streams the TUI reads from and draws to. Injectable so key handling can be tested without a real terminal. */
+export interface TuiIO {
+  stdin: NodeJS.ReadStream;
+  stdout: NodeJS.WriteStream;
 }
 
-function exitAltScreen(): void {
-  process.stdout.write("\x1b[?25h\x1b[?1049l");
+function enterAltScreen(out: NodeJS.WriteStream): void {
+  out.write("\x1b[?1049h\x1b[?25l");
 }
 
-async function waitForAnyKey(): Promise<void> {
-  process.stdout.write(`\n${ANSI_DIM}Press any key to return to server-config...${ANSI_RESET}`);
+function exitAltScreen(out: NodeJS.WriteStream): void {
+  out.write("\x1b[?25h\x1b[?1049l");
+}
+
+async function waitForAnyKey({ stdin, stdout }: TuiIO): Promise<void> {
+  stdout.write(`\n${ANSI_DIM}Press any key to return to server-config...${ANSI_RESET}`);
   await new Promise<void>((resolve) => {
-    const wasRaw = process.stdin.isRaw;
-    process.stdin.setRawMode(true);
-    process.stdin.resume();
+    const wasRaw = stdin.isRaw;
+    stdin.setRawMode(true);
+    stdin.resume();
     const onData = () => {
-      process.stdin.removeListener("data", onData);
-      if (!wasRaw) process.stdin.setRawMode(false);
+      stdin.removeListener("data", onData);
+      if (!wasRaw) stdin.setRawMode(false);
       resolve();
     };
-    process.stdin.once("data", onData);
+    stdin.once("data", onData);
   });
 }
 
 /** Runs an interactive full-screen keyboard TUI around server-config actions. */
-export async function runServerConfigTui(actions: TuiActions): Promise<void> {
+export async function runServerConfigTui(
+  actions: TuiActions,
+  io: TuiIO = { stdin: process.stdin, stdout: process.stdout }
+): Promise<void> {
+  const { stdin, stdout } = io;
   let snapshot = await actions.loadSnapshot();
   let state: TuiState = { tab: "endpoints", selectedIndex: 0 };
 
-  emitKeypressEvents(process.stdin);
-  enterAltScreen();
+  emitKeypressEvents(stdin);
+  enterAltScreen(stdout);
 
   const draw = () => {
-    const width = process.stdout.columns || 96;
-    const height = process.stdout.rows || 26;
-    process.stdout.write("\x1b[H\x1b[2J" + renderTuiFrame(snapshot, state, width, height));
+    const width = stdout.columns || 96;
+    const height = stdout.rows || 26;
+    stdout.write("\x1b[H\x1b[2J" + renderTuiFrame(snapshot, state, width, height));
   };
 
+  // While an action runs, @clack/prompts owns the keyboard. This TUI's own
+  // keypress listener stays attached the whole time (every listener gets
+  // every keystroke), so without this flag each key typed into a prompt was
+  // also read as a TUI shortcut: "q" or Esc quit the TUI mid-prompt, "a"
+  // opened a second prompt on top of the first, and arrows moved the
+  // selection behind it.
+  let busy = false;
+
   const runInteractive = async (fn: () => Promise<string | void>) => {
-    process.stdin.setRawMode(false);
-    exitAltScreen();
+    busy = true;
+    stdin.setRawMode(false);
+    exitAltScreen(stdout);
     try {
       const msg = await fn();
       snapshot = await actions.loadSnapshot();
       state = clampSelection(snapshot, { ...state, statusMessage: msg || undefined });
     } catch (err) {
-      state = { ...state, statusMessage: `Error: ${err instanceof Error ? err.message : String(err)}` };
-      await waitForAnyKey();
+      const message = err instanceof Error ? err.message : String(err);
+      // Printed here, on the normal screen: the status line only exists
+      // inside the alt screen, so without this the user is asked to press a
+      // key to continue without ever seeing what went wrong.
+      stdout.write(`\n${ANSI_RED}Error: ${message}${ANSI_RESET}\n`);
+      state = { ...state, statusMessage: `Error: ${message}` };
+      await waitForAnyKey(io);
+    } finally {
+      enterAltScreen(stdout);
+      stdin.setRawMode(true);
+      stdin.resume();
+      draw();
+      busy = false;
     }
-    enterAltScreen();
-    process.stdin.setRawMode(true);
-    process.stdin.resume();
-    draw();
   };
 
   try {
-    process.stdin.setRawMode(true);
-    process.stdin.resume();
+    stdin.setRawMode(true);
+    stdin.resume();
     draw();
 
     await new Promise<void>((resolve) => {
-      const onResize = () => draw();
+      // A resize mid-prompt must not paint the TUI frame over the prompt.
+      const onResize = () => {
+        if (!busy) draw();
+      };
       const cleanup = () => {
-        process.stdin.removeListener("keypress", onKeypress);
-        process.stdout.removeListener("resize", onResize);
+        stdin.removeListener("keypress", onKeypress);
+        stdout.removeListener("resize", onResize);
       };
 
       const onKeypress = async (str: string, key: Key) => {
+        if (busy) return;
         if ((key.ctrl && key.name === "c") || key.name === "escape" || str === "q") {
           cleanup();
           resolve();
@@ -325,12 +355,12 @@ export async function runServerConfigTui(actions: TuiActions): Promise<void> {
         draw();
       };
 
-      process.stdin.on("keypress", onKeypress);
-      process.stdout.on("resize", onResize);
+      stdin.on("keypress", onKeypress);
+      stdout.on("resize", onResize);
     });
   } finally {
-    if (process.stdin.isTTY) process.stdin.setRawMode(false);
-    process.stdin.pause();
-    exitAltScreen();
+    if (stdin.isTTY) stdin.setRawMode(false);
+    stdin.pause();
+    exitAltScreen(stdout);
   }
 }
