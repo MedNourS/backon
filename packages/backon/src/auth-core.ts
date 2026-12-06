@@ -35,20 +35,24 @@ export interface SignJwtOptions {
   /** Algorithm to sign with. Defaults to HS256. */
   alg?: SignatureAlgorithm;
   /**
-   * Optional lifetime in seconds. When set and `payload.exp` is omitted,
-   * sets `exp = Math.floor(Date.now() / 1000) + expiresInSeconds`.
+   * Token lifetime in seconds. When `payload.exp` is omitted, sets
+   * `exp = Math.floor(Date.now() / 1000) + expiresInSeconds`. Defaults to
+   * 7 days so a leaked token can't be used forever; pass `null` to issue a
+   * token that never expires.
    */
-  expiresInSeconds?: number;
+  expiresInSeconds?: number | null;
 }
 
 const DEFAULT_ALG: SignatureAlgorithm = "HS256";
+const DEFAULT_EXPIRES_IN_SECONDS = 7 * 24 * 60 * 60; // 7 days
 const textEncoder = new TextEncoder();
 
 /** Signs a JWT payload using HS256 by default (matching requireAuth's default). */
 export function signJwt(payload: JWTPayload, options: SignJwtOptions): Promise<string> {
+  const lifetime = options.expiresInSeconds === undefined ? DEFAULT_EXPIRES_IN_SECONDS : options.expiresInSeconds;
   const finalPayload: JWTPayload =
-    options.expiresInSeconds !== undefined && payload.exp === undefined
-      ? { ...payload, exp: Math.floor(Date.now() / 1000) + options.expiresInSeconds }
+    lifetime !== null && payload.exp === undefined
+      ? { ...payload, exp: Math.floor(Date.now() / 1000) + lifetime }
       : payload;
   return sign(finalPayload, options.secret, options.alg ?? DEFAULT_ALG);
 }
