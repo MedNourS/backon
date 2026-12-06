@@ -1,7 +1,9 @@
 {
   "name": "backon-monorepo",
   "private": true,
-  "workspaces": ["packages/*"],
+  "workspaces": [
+    "packages/*"
+  ],
   "scripts": {
     "test": "bun test",
     "typecheck": "bun run --filter='*' typecheck",
@@ -9,5 +11,6 @@
     "check": "bun run typecheck && bun run build && bun test",
     "outdated": "bun outdated",
     "release": "bash scripts/release.sh"
-  }
+  },
+  "version": "0.1.0"
 }
