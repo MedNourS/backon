@@ -6,6 +6,7 @@ import { AppError } from "../error";
 import { logger } from "../logger";
 import { requestLogger } from "./logger";
 import { trackRoutes } from "./router-registry";
+import { isResponseValidationMode, type ResponseValidationMode } from "../response-validation-core";
 
 export interface CreateAppOptions {
   /** Allowed CORS origins. Defaults to ALLOWED_ORIGINS env var (comma-separated), closed by default. */
@@ -17,6 +18,15 @@ export interface CreateAppOptions {
    * (`Access-Control-Allow-Credentials: true`). Off by default.
    */
   credentials?: boolean;
+  /**
+   * What defineRoute() does when a response doesn't match its `response`
+   * schema: "strict" fails the request with a 500, "warn" logs it and sends
+   * the response anyway, "strip" sends only the fields the schema lists, and
+   * "off" skips the check. Defaults to "strict" outside production and "off"
+   * in production; the BACKON_VALIDATE_RESPONSES environment variable can
+   * change that default.
+   */
+  validateResponses?: ResponseValidationMode;
 }
 
 const DEFAULT_BODY_LIMIT_BYTES = 1024 * 1024; // 1mb
@@ -50,6 +60,17 @@ export function createApp(options: CreateAppOptions = {}): Express {
   // app (or a Router() mounted onto it) adds afterward — including /health
   // below — is tracked for generateOpenApiSpec(). See router-registry.ts.
   const app = trackRoutes(express());
+
+  if (options.validateResponses !== undefined && !isResponseValidationMode(options.validateResponses)) {
+    throw new Error(`createApp: validateResponses must be "strict", "warn", "strip" or "off", got ${JSON.stringify(options.validateResponses)}`);
+  }
+  const validateResponses = options.validateResponses;
+  if (validateResponses) {
+    app.use((_req, res, next) => {
+      res.locals.validateResponses = validateResponses;
+      next();
+    });
+  }
 
   app.use(requestLogger);
   app.use(helmet());

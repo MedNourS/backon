@@ -1,5 +1,6 @@
 import type { Context } from "hono";
 import type { JWTPayload } from "hono/utils/jwt/types";
+import type { ResponseValidationMode } from "./response-validation-core";
 
 /**
  * Hono's own generics for per-request state (c.get/c.set). Extend this as
@@ -11,6 +12,8 @@ export interface Env {
     requestId: string;
     /** Set by requireAuth() middleware; undefined on any route it hasn't run on. */
     auth?: JWTPayload;
+    /** Set by createApp({ validateResponses }); defineRoute() falls back to the environment default when unset. */
+    validateResponses?: ResponseValidationMode;
   };
 }
 

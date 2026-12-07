@@ -1,12 +1,21 @@
 import type { Request, Response, NextFunction } from "express";
 import { z, type ZodType } from "zod";
 import { AppError } from "../error";
+import { defaultResponseValidationMode, enforceResponseSchema, isSuccessStatus } from "../response-validation-core";
 import { createContext, type BackonContext } from "./types";
 
 export interface RouteSchema<B = undefined, Q = undefined, P = undefined> {
   body?: ZodType<B>;
   query?: ZodType<Q>;
   params?: ZodType<P>;
+  /**
+   * What a successful (2xx) JSON response looks like. Shown in the generated
+   * API docs, and checked against what the handler sends through ctx.json():
+   * see ResponseValidationMode for what happens on a mismatch and when it runs.
+   */
+  response?: ZodType;
+  /** Which status the docs list `response` under. Defaults to 200; use 201 for a route that creates something. */
+  responseStatus?: number;
 }
 
 export interface RouteData<B, Q, P> {
@@ -78,6 +87,8 @@ export function defineRoute<B = undefined, Q = undefined, P = undefined>(
         params = parsed.data;
       }
 
+      if (schema.response) checkJsonResponses(req, res, schema.response);
+
       const ctx = createContext(req, res);
       await handler(ctx, { body, query, params });
     } catch (err) {
@@ -86,4 +97,25 @@ export function defineRoute<B = undefined, Q = undefined, P = undefined>(
   };
   wrapped.__backonRouteSchema = schema as RouteSchema<unknown, unknown, unknown>;
   return wrapped;
+}
+
+/**
+ * Express has no returned Response to inspect, so the check goes where the
+ * JSON leaves: res.json() is wrapped for this one request. A mismatch throws
+ * out of ctx.json(), which lands in the handler's own try/catch above and
+ * from there in the error handler, same as any other AppError. Only
+ * successful responses are checked, as in the Hono version.
+ */
+function checkJsonResponses(req: Request, res: Response, schema: ZodType): void {
+  const mode = (res.locals.validateResponses as ReturnType<typeof defaultResponseValidationMode> | undefined) ?? defaultResponseValidationMode();
+  if (mode === "off") return;
+
+  const sendJson = res.json.bind(res);
+  res.json = (data: unknown) => {
+    if (!isSuccessStatus(res.statusCode)) return sendJson(data);
+    // Normalize through JSON serialization (e.g. Date -> ISO string) so Express
+    // validates the exact wire payload, matching Hono's response.clone().json().
+    const normalized = data === undefined ? undefined : JSON.parse(JSON.stringify(data));
+    return sendJson(enforceResponseSchema(schema, normalized, mode, `${req.method} ${req.path}`));
+  };
 }

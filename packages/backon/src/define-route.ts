@@ -1,5 +1,6 @@
 import { z, type ZodType } from "zod";
 import { AppError } from "./error";
+import { defaultResponseValidationMode, enforceResponseSchema, isSuccessStatus } from "./response-validation-core";
 import type { BackonContext } from "./types";
 
 /** Zod schemas for the parts of a request worth validating. All optional — skip whatever isn't needed. */
@@ -7,6 +8,14 @@ export interface RouteSchema<B = undefined, Q = undefined, P = undefined> {
   body?: ZodType<B>;
   query?: ZodType<Q>;
   params?: ZodType<P>;
+  /**
+   * What a successful (2xx) JSON response looks like. Shown in the generated
+   * API docs, and checked against what the handler actually sends: see
+   * ResponseValidationMode for what happens on a mismatch and when it runs.
+   */
+  response?: ZodType;
+  /** Which status the docs list `response` under. Defaults to 200; use 201 for a route that creates something. */
+  responseStatus?: number;
 }
 
 export interface RouteData<B, Q, P> {
@@ -91,8 +100,37 @@ export function defineRoute<B = undefined, Q = undefined, P = undefined>(
       params = parsed.data;
     }
 
-    return handler(c, { body, query, params });
+    const response = await handler(c, { body, query, params });
+    return schema.response ? validateResponse(c, schema.response, response) : response;
   };
   wrapped.__backonRouteSchema = schema as RouteSchema<unknown, unknown, unknown>;
   return wrapped;
+}
+
+/**
+ * Checks a handler's JSON response against the route's `response` schema.
+ * Only successful JSON responses are looked at: a 404 or a 400 describes a
+ * different shape (the standard error body), and a 204 or a file has no JSON
+ * to check.
+ */
+async function validateResponse(c: BackonContext, schema: ZodType, response: Response): Promise<Response> {
+  const mode = c.get("validateResponses") ?? defaultResponseValidationMode();
+  if (mode === "off" || !isSuccessStatus(response.status)) return response;
+  if (!(response.headers.get("content-type") ?? "").includes("application/json")) return response;
+
+  let data: unknown;
+  try {
+    data = await response.clone().json();
+  } catch {
+    return response; // claims to be JSON but isn't parseable: not a shape mismatch, leave it alone
+  }
+
+  const checked = enforceResponseSchema(schema, data, mode, `${c.req.method} ${c.req.path}`);
+  if (checked === data) return response;
+
+  // strip mode: send the schema's output. Everything but the body (status,
+  // headers a handler set) carries over; the length no longer matches.
+  const headers = new Headers(response.headers);
+  headers.delete("content-length");
+  return new Response(JSON.stringify(checked), { status: response.status, headers });
 }

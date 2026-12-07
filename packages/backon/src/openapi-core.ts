@@ -12,6 +12,8 @@ export interface RouteSchemaLike {
   body?: ZodType<unknown>;
   query?: ZodType<unknown>;
   params?: ZodType<unknown>;
+  response?: ZodType<unknown>;
+  responseStatus?: number;
 }
 
 export interface CollectedRoute {
@@ -31,12 +33,26 @@ function paramNames(path: string): string[] {
     .filter((name): name is string => name !== undefined);
 }
 
-function toOpenApiSchema(schema: ZodType<unknown>): Record<string, unknown> {
-  return z.toJSONSchema(schema, { target: "openapi-3.0", unrepresentable: "any" }) as Record<string, unknown>;
+/**
+ * "input" describes what a client may send (a field with a default isn't
+ * required, a coerced number is documented as a number); "output" describes
+ * what comes back.
+ */
+function toOpenApiSchema(schema: ZodType<unknown>, io: "input" | "output" = "input"): Record<string, unknown> {
+  return z.toJSONSchema(schema, { target: "openapi-3.0", unrepresentable: "any", io }) as Record<string, unknown>;
 }
 
 function buildOperation(path: string, schema: RouteSchemaLike): Record<string, unknown> {
-  const operation: Record<string, unknown> = { responses: { "200": { description: "Success" } } };
+  const operation: Record<string, unknown> = {
+    responses: schema.response
+      ? {
+          [String(schema.responseStatus ?? 200)]: {
+            description: "Success",
+            content: { "application/json": { schema: toOpenApiSchema(schema.response, "output") } },
+          },
+        }
+      : { "200": { description: "Success" } },
+  };
   const parameters: unknown[] = [];
 
   if (schema.params) {
