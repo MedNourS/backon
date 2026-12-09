@@ -347,10 +347,10 @@ function funcArgs(method${ann("any")}) {
   return args;
 }
 
-function typedFuncArgs(method${ann("any")}) {
+function typedFuncArgs(method${ann("any")}, aliasOf${ann("any")}) {
   const parts = paramNames(method.path).map((name) => name + ": string");
-  if (method.needsBody) parts.push("body: z.infer<typeof " + method.name + "BodySchema>");
-  if (method.needsQuery) parts.push("query: z.infer<typeof " + method.name + "QuerySchema>");
+  if (method.needsBody) parts.push("body: z.infer<typeof " + aliasOf(method.name + "BodySchema") + ">");
+  if (method.needsQuery) parts.push("query: z.infer<typeof " + aliasOf(method.name + "QuerySchema") + ">");
   return parts.join(", ");
 }
 
@@ -373,6 +373,7 @@ for (const route of routes) {
     name: m[3],
     needsBody: new RegExp("export\\\\s+const\\\\s+" + m[3] + "BodySchema\\\\b").test(controllerContents),
     needsQuery: new RegExp("export\\\\s+const\\\\s+" + m[3] + "QuerySchema\\\\b").test(controllerContents),
+    needsResponse: new RegExp("export\\\\s+const\\\\s+" + m[3] + "ResponseSchema\\\\b").test(controllerContents),
   }));
   if (methods.length > 0) groups.push({ route, methods });
 }
@@ -382,6 +383,18 @@ if (groups.length === 0) {
   process.exit(0);
 }
 
+const schemaCounts = new Map();
+for (const group of groups) {
+  for (const m of group.methods) {
+    if (m.needsBody) schemaCounts.set(m.name + "BodySchema", (schemaCounts.get(m.name + "BodySchema") || 0) + 1);
+    if (m.needsQuery) schemaCounts.set(m.name + "QuerySchema", (schemaCounts.get(m.name + "QuerySchema") || 0) + 1);
+    if (m.needsResponse) schemaCounts.set(m.name + "ResponseSchema", (schemaCounts.get(m.name + "ResponseSchema") || 0) + 1);
+  }
+}
+function localSchemaName(route${ann("string")}, schemaName${ann("string")}) {
+  return (schemaCounts.get(schemaName) || 0) > 1 ? camelCase(route) + "_" + schemaName : schemaName;
+}
+
 const importLines = [];
 if (TYPED) {
   importLines.push('import type { z } from "zod";');
@@ -389,8 +402,14 @@ if (TYPED) {
   for (const group of groups) {
     const names = [];
     for (const m of group.methods) {
-      if (m.needsBody) names.push(m.name + "BodySchema");
-      if (m.needsQuery) names.push(m.name + "QuerySchema");
+      for (const s of [
+        ...(m.needsBody ? [m.name + "BodySchema"] : []),
+        ...(m.needsQuery ? [m.name + "QuerySchema"] : []),
+        ...(m.needsResponse ? [m.name + "ResponseSchema"] : []),
+      ]) {
+        const local = localSchemaName(group.route, s);
+        names.push(local === s ? s : s + " as " + local);
+      }
     }
     if (names.length > 0) namesByModule.set("../src/endpoints/" + group.route + "/" + group.route + ".controller", names);
   }
@@ -424,11 +443,14 @@ const helperLines = [
 
 const groupBlocks = groups.map((group) => {
   const varName = camelCase(group.route) + "Api";
+  const aliasOf = (s${ann("string")}) => localSchemaName(group.route, s);
   const methodLines = group.methods.map((m) => {
-    const signature = TYPED ? typedFuncArgs(m) : funcArgs(m).join(", ");
-    const genericPrefix = TYPED ? "<T = unknown>" : "";
+    const signature = TYPED ? typedFuncArgs(m, aliasOf) : funcArgs(m).join(", ");
+    const hasResp = TYPED && m.needsResponse;
+    const responseType = hasResp ? "z.infer<typeof " + aliasOf(m.name + "ResponseSchema") + ">" : "T";
+    const genericPrefix = TYPED && !hasResp ? "<T = unknown>" : "";
 
-    let call = "request" + (TYPED ? "<T>" : "") + "(" + pathExpr(group.route, m);
+    let call = "request" + (TYPED ? "<" + responseType + ">" : "") + "(" + pathExpr(group.route, m);
     if (m.needsQuery) call += ' + "?" + new URLSearchParams(query' + (TYPED ? " as any" : "") + ").toString()";
 
     const initParts = [];

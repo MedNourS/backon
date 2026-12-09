@@ -58,6 +58,7 @@ async function startTui(overrides: Partial<TuiActions> = {}) {
     addJunctionTable: noop,
     addColumn: noop,
     removeTable: noop,
+    addCrudFromTable: noop,
     generateClient: async () => "",
     generateDocs: async () => "",
     ...overrides,

@@ -92,6 +92,50 @@ describe("generate-client script (TypeScript)", () => {
     expect(contents).not.toMatch(/\bcreateBodySchema\b/);
   });
 
+  it("uses ResponseSchema for return types and aliases colliding schema names across endpoints", async () => {
+    const cwd = await makeTmpDir();
+    const { root } = await generateProject(
+      { projectName: ".", framework: "hono", language: "typescript", db: "none", routes: [], copyEnv: false },
+      cwd
+    );
+    await addRoute("users", root);
+    await addMethod(
+      "users",
+      {
+        verb: "post",
+        path: "/",
+        name: "create",
+        needsBody: true,
+        needsQuery: false,
+        needsResponse: true,
+        bodySpec: { fields: [{ name: "email", kind: "email" }] },
+        responseSpec: { fields: [{ name: "id", kind: "uuid" }] },
+      },
+      root
+    );
+    await addRoute("orders", root);
+    await addMethod(
+      "orders",
+      {
+        verb: "post",
+        path: "/",
+        name: "create",
+        needsBody: true,
+        needsQuery: false,
+      },
+      root
+    );
+
+    await runGenerateClient(root, "ts");
+    const contents = await readFile(join(root, "client/api.ts"), "utf-8");
+    expect(contents).toContain("createBodySchema as users_createBodySchema");
+    expect(contents).toContain("createBodySchema as orders_createBodySchema");
+    expect(contents).toContain("createResponseSchema");
+    expect(contents).toContain(
+      'create: (body: z.infer<typeof users_createBodySchema>) => request<z.infer<typeof createResponseSchema>>("/users", { method: "POST", body: JSON.stringify(body) }),'
+    );
+  });
+
   it("produces output that typechecks against the real project", async () => {
     const cwd = await makeTmpDir();
     const { root } = await generateProject(

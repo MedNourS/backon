@@ -1,4 +1,5 @@
 import type { Framework, Language } from "../prompts";
+import { renderSchemaDeclaration, type ObjectSpec } from "../schema-spec";
 
 export function pascalCase(name: string): string {
   return name
@@ -24,6 +25,12 @@ export interface MethodSpec {
   name: string;
   needsBody: boolean;
   needsQuery: boolean;
+  needsResponse?: boolean;
+  /** Optional structured schema specs from the TUI schema builder or CRUD-from-table generator. */
+  bodySpec?: ObjectSpec;
+  querySpec?: ObjectSpec;
+  paramsSpec?: ObjectSpec;
+  responseSpec?: ObjectSpec;
 }
 
 /** Path params come straight from the URL pattern — no guessing needed, unlike body/query shape. */
@@ -130,22 +137,47 @@ export function renderControllerMethod(spec: MethodSpec): string {
   const lines: string[] = [];
 
   if (paramNames.length > 0) {
-    const shape = paramNames.map((name) => `${name}: z.string()`).join(", ");
-    lines.push(`export const ${spec.name}ParamsSchema = z.object({ ${shape} });`);
+    if (spec.paramsSpec && spec.paramsSpec.fields.length > 0) {
+      lines.push(renderSchemaDeclaration(`${spec.name}ParamsSchema`, spec.paramsSpec, "params"));
+    } else {
+      const shape = paramNames.map((name) => `${name}: z.string()`).join(", ");
+      lines.push(`export const ${spec.name}ParamsSchema = z.object({ ${shape} });`);
+    }
   }
   if (spec.needsBody) {
-    lines.push(`// TODO: replace with the real shape of "${spec.name}"'s request body`);
-    lines.push(`export const ${spec.name}BodySchema = z.object({});`);
+    if (spec.bodySpec && spec.bodySpec.fields.length > 0) {
+      lines.push(renderSchemaDeclaration(`${spec.name}BodySchema`, spec.bodySpec, "body"));
+    } else {
+      lines.push(`// TODO: replace with the real shape of "${spec.name}"'s request body`);
+      lines.push(`export const ${spec.name}BodySchema = z.object({});`);
+    }
   }
   if (spec.needsQuery) {
-    lines.push(`// TODO: replace with the real shape of "${spec.name}"'s query params`);
-    lines.push(`export const ${spec.name}QuerySchema = z.object({});`);
+    if (spec.querySpec && spec.querySpec.fields.length > 0) {
+      lines.push(renderSchemaDeclaration(`${spec.name}QuerySchema`, spec.querySpec, "query"));
+    } else {
+      lines.push(`// TODO: replace with the real shape of "${spec.name}"'s query params`);
+      lines.push(`export const ${spec.name}QuerySchema = z.object({});`);
+    }
+  }
+  const hasResponse = Boolean(spec.needsResponse || spec.responseSpec);
+  if (hasResponse) {
+    if (spec.responseSpec && (spec.responseSpec.fields.length > 0 || spec.responseSpec.list)) {
+      lines.push(renderSchemaDeclaration(`${spec.name}ResponseSchema`, spec.responseSpec, "response"));
+    } else {
+      lines.push(`// TODO: replace with the real shape of "${spec.name}"'s response`);
+      lines.push(`export const ${spec.name}ResponseSchema = z.object({});`);
+    }
   }
 
   const schemaEntries: string[] = [];
   if (paramNames.length > 0) schemaEntries.push(`params: ${spec.name}ParamsSchema`);
   if (spec.needsBody) schemaEntries.push(`body: ${spec.name}BodySchema`);
   if (spec.needsQuery) schemaEntries.push(`query: ${spec.name}QuerySchema`);
+  if (hasResponse) {
+    schemaEntries.push(`response: ${spec.name}ResponseSchema`);
+    if (spec.verb === "post") schemaEntries.push(`responseStatus: 201`);
+  }
   const schemaObject = schemaEntries.length > 0 ? `{ ${schemaEntries.join(", ")} }` : "{}";
 
   const callArgs = serviceCallArgs(spec).join(", ");

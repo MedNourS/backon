@@ -102,7 +102,7 @@ export function appendStatements(sourceFile: SourceFile, code: string): void {
  * can tell "nothing there" apart from "removed everything there was".
  */
 export function removeControllerMethod(sourceFile: SourceFile, name: string): boolean {
-  const targets = new Set([name, `${name}ParamsSchema`, `${name}BodySchema`, `${name}QuerySchema`]);
+  const targets = new Set([name, `${name}ParamsSchema`, `${name}BodySchema`, `${name}QuerySchema`, `${name}ResponseSchema`]);
   let removed = false;
   for (const stmt of sourceFile.getVariableStatements()) {
     const decls = stmt.getDeclarations();
@@ -167,7 +167,12 @@ export function removeServiceMethod(sourceFile: SourceFile, name: string): boole
   if (!fn) return false;
   fn.remove();
 
-  const methodTypeNames = new Set([`${name}ParamsSchema`, `${name}BodySchema`, `${name}QuerySchema`]);
+  const methodTypeNames = new Set([
+    `${name}ParamsSchema`,
+    `${name}BodySchema`,
+    `${name}QuerySchema`,
+    `${name}ResponseSchema`,
+  ]);
   for (const importDecl of sourceFile.getImportDeclarations()) {
     const names = importDecl.getNamedImports().map((ni) => ni.getName());
     if (names.length > 0 && names.every((n) => methodTypeNames.has(n))) {
@@ -177,7 +182,7 @@ export function removeServiceMethod(sourceFile: SourceFile, name: string): boole
   return true;
 }
 
-const SCHEMA_CONST_SUFFIXES = ["ParamsSchema", "BodySchema", "QuerySchema"];
+const SCHEMA_CONST_SUFFIXES = ["ParamsSchema", "BodySchema", "QuerySchema", "ResponseSchema"];
 
 function isSchemaConstStatement(node: Node): boolean {
   if (!Node.isVariableStatement(node)) return false;

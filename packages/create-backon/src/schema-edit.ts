@@ -24,6 +24,10 @@ export interface ParsedColumn {
   type?: string;
   /** Referenced table's JS identifier, when this column is a `.references(() => X.id)` foreign key. */
   references?: string;
+  notNull?: boolean;
+  hasDefault?: boolean;
+  isPrimaryKey?: boolean;
+  varcharLength?: number;
 }
 
 export interface ParsedTable {
@@ -58,10 +62,16 @@ export function parseSchemaTables(contents: string): ParsedTable[] {
     if (columnsArg && Node.isObjectLiteralExpression(columnsArg)) {
       for (const prop of columnsArg.getProperties()) {
         if (!Node.isPropertyAssignment(prop)) continue;
+        const initText = prop.getInitializer()?.getText() ?? "";
+        const varcharMatch = initText.match(/varchar\([^,]+,\s*\{\s*length:\s*(\d+)/);
         columns.push({
           key: prop.getName(),
           type: findColumnBuilderType(prop),
           references: findReferencedTable(prop),
+          notNull: initText.includes(".notNull()"),
+          hasDefault: /\.default(?:Now|Random)?\(/.test(initText),
+          isPrimaryKey: initText.includes(".primaryKey()"),
+          ...(varcharMatch ? { varcharLength: Number(varcharMatch[1]) } : {}),
         });
       }
     }

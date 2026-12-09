@@ -99,7 +99,15 @@ describe("detectMethodValidation", () => {
     await addMethod("users", { verb: "get", path: "/", name: "list", needsBody: false, needsQuery: false }, root);
     await addMethod("users", { verb: "post", path: "/", name: "create", needsBody: true, needsQuery: true }, root);
 
-    expect(await detectMethodValidation("users", "list", root)).toEqual({ needsBody: false, needsQuery: false });
-    expect(await detectMethodValidation("users", "create", root)).toEqual({ needsBody: true, needsQuery: true });
+    expect(await detectMethodValidation("users", "list", root)).toEqual({
+      needsBody: false,
+      needsQuery: false,
+      needsResponse: false,
+    });
+    expect(await detectMethodValidation("users", "create", root)).toEqual({
+      needsBody: true,
+      needsQuery: true,
+      needsResponse: false,
+    });
   });
 });
