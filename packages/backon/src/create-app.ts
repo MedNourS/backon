@@ -3,7 +3,7 @@ import { secureHeaders } from "hono/secure-headers";
 import { cors } from "hono/cors";
 import { compress } from "hono/compress";
 import { bodyLimit } from "hono/body-limit";
-import { AppError } from "./error";
+import { AppError, appErrorFromDatabase } from "./error";
 import { logger, requestLogger } from "./logger";
 import { isResponseValidationMode, type ResponseValidationMode } from "./response-validation-core";
 import type { Env } from "./types";
@@ -107,11 +107,12 @@ export function createApp(options: CreateAppOptions = {}) {
   app.get("/health", (c) => c.json({ status: "ok" }));
 
   app.onError((err, c) => {
-    if (err instanceof AppError) {
-      logger.warn({ requestId: c.get("requestId"), code: err.code, details: err.details }, err.message);
+    const expected = err instanceof AppError ? err : appErrorFromDatabase(err);
+    if (expected) {
+      logger.warn({ requestId: c.get("requestId"), code: expected.code, details: expected.details }, expected.message);
       return c.json(
-        { error: { code: err.code, message: err.message, details: err.details } },
-        err.statusCode as any
+        { error: { code: expected.code, message: expected.message, details: expected.details } },
+        expected.statusCode as any
       );
     }
 

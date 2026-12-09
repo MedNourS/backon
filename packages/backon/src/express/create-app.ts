@@ -2,7 +2,7 @@ import express, { type Express, type NextFunction, type Request, type Response }
 import cors from "cors";
 import helmet from "helmet";
 import compression from "compression";
-import { AppError } from "../error";
+import { AppError, appErrorFromDatabase } from "../error";
 import { logger } from "../logger";
 import { requestLogger } from "./logger";
 import { trackRoutes } from "./router-registry";
@@ -111,14 +111,15 @@ export function attachErrorHandler(app: Express): void {
       return;
     }
 
-    if (err instanceof AppError) {
+    const expected = err instanceof AppError ? err : appErrorFromDatabase(err);
+    if (expected) {
       logger.warn(
-        { requestId: res.locals.requestId, code: err.code, details: err.details },
-        err.message
+        { requestId: res.locals.requestId, code: expected.code, details: expected.details },
+        expected.message
       );
       res
-        .status(err.statusCode)
-        .json({ error: { code: err.code, message: err.message, details: err.details } });
+        .status(expected.statusCode)
+        .json({ error: { code: expected.code, message: expected.message, details: expected.details } });
       return;
     }
 
