@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.10.1
+
+- Express `defineUpload()` now enforces `maxBodyBytes` across the full multipart request, including chunked requests without `Content-Length`.
+- Express `rateLimit()` now accepts asynchronous `keyGenerator` functions, matching Hono.
+
 ## 0.7.1
 
 **Fix:** a real production deployment on Vercel (Bun runtime) crashed on every single request with `ResolveMessage {}` / `Cannot find module '@mednours/backon'`, even though `bun install` reported the package installed successfully at build time and the build itself succeeded. Root-caused via a live bisection against Vercel's own infrastructure (a series of minimal preview deployments, comparing what worked against what crashed): Vercel's Bun function bundler resolves this package's `"bun"` export condition (added in 0.7.0) to `./src/index.ts` — a raw TypeScript source file inside `node_modules` — fails to trace/bundle it correctly, and silently omits the entire package from the deployed Lambda. Confirmed directly: deploying a vendored copy of 0.7.0 with only the `"bun"` condition stripped out fixed the crash; the unmodified 0.7.0 package reproduced it every time.

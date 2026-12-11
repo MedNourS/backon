@@ -7,7 +7,7 @@
     },
     "packages/backon": {
       "name": "@mednours/backon",
-      "version": "0.10.0",
+      "version": "0.10.1",
       "dependencies": {
         "hono": "^4.13.23",
         "pino": "^10",
@@ -53,7 +53,7 @@
     },
     "packages/create-backon": {
       "name": "create-backon",
-      "version": "0.18.0",
+      "version": "0.18.1",
       "bin": {
         "create-backon": "./dist/cli.js",
       },

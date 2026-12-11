@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.18.1
+
+- Auth scaffolding rejects incompatible existing `users` schemas and route conflicts before changing project files, preserves `.env`, validates secrets before database work, and rate-limits login and registration by client.
+- CRUD scaffolding blocks generic account-table endpoints, maps PostgreSQL `numeric` values according to Drizzle's mode, and only assigns the selected user-reference column from the session.
+
 ## 0.13.3
 
 - Fix: 0.13.2's `"framework": "hono"`/`"express"` pin in `vercel.json` was necessary but not sufficient — a real Vercel build with that pin in place still failed outright: `Error: No entrypoint found which imports hono. Found possible entrypoints: index.ts, src/app.ts`. Turns out Vercel's Hono/Express zero-config builder does a second check beyond the framework pin: it statically scans the candidate entry file itself for a literal `import ... from "hono"`/`"express"`, and refuses to build without one. Since every entry file this CLI generates goes through `createApp()` from `@mednours/backon`, none of them ever contained that literal import — the framework pin got the right builder to run, and that builder then correctly (if unhelpfully, until now) refused to build. Fixed by having `renderAppTs()` (`templates/base.ts`) emit a bare `import "hono";`/`import "express";` at the top of the generated `src/app.<ext>`, for the `vercel` deploy target only — present purely to be found by Vercel's scan, nothing in the file calls it. Verified against a real, fresh scaffold + `bun install` (pulling the actually-published `@mednours/backon@0.7.0`, not the workspace-linked version) + `tsc --noEmit`, for both `hono` and `express`, both clean. Two regression tests added asserting the import line is present in the generated `src/app.ts`.

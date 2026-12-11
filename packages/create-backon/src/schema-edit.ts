@@ -27,7 +27,9 @@ export interface ParsedColumn {
   notNull?: boolean;
   hasDefault?: boolean;
   isPrimaryKey?: boolean;
+  isUnique?: boolean;
   varcharLength?: number;
+  numericMode?: "number" | "bigint" | "string";
 }
 
 export interface ParsedTable {
@@ -64,14 +66,17 @@ export function parseSchemaTables(contents: string): ParsedTable[] {
         if (!Node.isPropertyAssignment(prop)) continue;
         const initText = prop.getInitializer()?.getText() ?? "";
         const varcharMatch = initText.match(/varchar\([^,]+,\s*\{\s*length:\s*(\d+)/);
+        const numericMode = initText.match(/numeric\([^,]+,\s*\{\s*mode:\s*["'](number|bigint|string)["']/)?.[1];
         columns.push({
           key: prop.getName(),
           type: findColumnBuilderType(prop),
           references: findReferencedTable(prop),
           notNull: initText.includes(".notNull()"),
-          hasDefault: /\.default(?:Now|Random)?\(/.test(initText),
+          hasDefault: /\.default(?:Now|Random)?\(|\.generated(?:Always|ByDefault)AsIdentity\(/.test(initText),
           isPrimaryKey: initText.includes(".primaryKey()"),
+          isUnique: initText.includes(".unique()"),
           ...(varcharMatch ? { varcharLength: Number(varcharMatch[1]) } : {}),
+          ...(numericMode ? { numericMode: numericMode as ParsedColumn["numericMode"] } : {}),
         });
       }
     }
