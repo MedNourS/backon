@@ -1,0 +1,73 @@
+name: Publish npm package
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name }}
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Select package from release tag
+        id: package
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        shell: bash
+        run: |
+          case "$RELEASE_TAG" in
+            backon-v*)
+              package_dir="packages/backon"
+              expected_version="${RELEASE_TAG#backon-v}"
+              ;;
+            create-backon-v*)
+              package_dir="packages/create-backon"
+              expected_version="${RELEASE_TAG#create-backon-v}"
+              ;;
+            *)
+              echo "Unsupported release tag: $RELEASE_TAG" >&2
+              echo "Use backon-v<version> or create-backon-v<version>." >&2
+              exit 1
+              ;;
+          esac
+
+          cd "$package_dir"
+          actual_version="$(bun -e 'console.log(require("./package.json").version)')"
+          if [[ "$actual_version" != "$expected_version" ]]; then
+            echo "Tag version $expected_version does not match package version $actual_version." >&2
+            exit 1
+          fi
+
+          printf 'package_dir=%s\n' "$package_dir" >> "$GITHUB_OUTPUT"
+
+      - name: Run package checks and build
+        working-directory: ${{ steps.package.outputs.package_dir }}
+        run: bun run prepublishOnly
+
+      - name: Publish to npm
+        working-directory: ${{ steps.package.outputs.package_dir }}
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        shell: bash
+        run: |
+          if [[ -z "$NPM_TOKEN" ]]; then
+            echo "Missing Actions secret NPM_TOKEN." >&2
+            exit 1
+          fi
+
+          umask 077
+          printf '//registry.npmjs.org/:_authToken=%s\n' "$NPM_TOKEN" > "$HOME/.npmrc"
+          bun publish --access public --ignore-scripts

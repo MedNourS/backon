@@ -32,7 +32,7 @@ afterEach(async () => {
  * points at the users table, and CRUD for it. Each piece has its own tests against generated
  * text; this checks that the pieces still compile together, in a project with real dependencies.
  */
-async function scaffoldFullProject(framework: "hono" | "express", authMode: AuthMode): Promise<string> {
+async function scaffoldFullProject(framework: "hono" | "express", authMode: AuthMode, ownerScoped = false): Promise<string> {
   const cwd = await mkdtemp(join(tmpdir(), "create-backon-scaffold-typecheck-"));
   cleanupDirs.push(cwd);
 
@@ -55,7 +55,7 @@ async function scaffoldFullProject(framework: "hono" | "express", authMode: Auth
     },
     root
   );
-  await scaffoldCrudFromTable("posts", undefined, root);
+  await scaffoldCrudFromTable("posts", undefined, root, { ownerScoped });
 
   // Test the current package's types, not a stale npm release.
   const pkgPath = join(root, "package.json");
@@ -91,6 +91,12 @@ describe("a project scaffolded with auth, a table and CRUD", () => {
     ["express", "cookie"],
   ] as const)("typechecks (%s, %s auth)", async (framework, authMode) => {
     const root = await scaffoldFullProject(framework, authMode);
+    const { exitCode, output } = await typecheck(root);
+    expect(exitCode, `typecheck failed:\n${output}`).toBe(0);
+  }, 90_000);
+
+  it("typechecks owner-scoped CRUD", async () => {
+    const root = await scaffoldFullProject("hono", "cookie", true);
     const { exitCode, output } = await typecheck(root);
     expect(exitCode, `typecheck failed:\n${output}`).toBe(0);
   }, 90_000);

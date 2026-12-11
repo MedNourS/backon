@@ -15,4 +15,4 @@
 ## Verification & Publishing
 
 - `bun run check` — runs `typecheck`, `bun test`, and `build` across all workspace packages.
-- `bun run release <backon|create-backon>` — runs [scripts/release.sh](./scripts/release.sh) (typecheck, test, dry-run pack, interactive confirmation before `npm publish --access public`). Never invoke `npm publish` directly from the repo root.
+- `bun run release [backon|create-backon] [patch|minor|major]` — selects a package/version increment, updates its manifest and `bun.lock`, runs prepublish checks, previews the tarball, and asks before `bun publish --access public`. It creates no commits or tags.

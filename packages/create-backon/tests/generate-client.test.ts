@@ -144,7 +144,32 @@ describe("generate-client script (TypeScript)", () => {
     );
     await addRoute("users", root);
     await addCrudMethods("users", root);
+    await addRoute("catalog", root);
+    await addMethod(
+      "catalog",
+      {
+        verb: "get",
+        path: "/",
+        name: "list",
+        needsBody: false,
+        needsQuery: false,
+        needsResponse: true,
+        responseSpec: { list: true, fields: [{ name: "id", kind: "uuid" }] },
+      },
+      root
+    );
     await runGenerateClient(root, "ts");
+    await writeFile(
+      join(root, "client/type-contract.ts"),
+      `import { catalogApi, usersApi } from "./api";
+
+const catalogItems: Promise<Array<{ id: string }>> = catalogApi.list();
+const customUsersResult: Promise<{ ok: boolean }> = usersApi.list<{ ok: boolean }>();
+
+void catalogItems;
+void customUsersResult;
+`
+    );
 
     // Point @mednours/backon at the local workspace build so typechecking tests
     // the current package types (e.g. Zod 4 / TS 7) rather than a stale npm release.

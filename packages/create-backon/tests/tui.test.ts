@@ -7,6 +7,7 @@ const SNAPSHOT: TuiSnapshot = {
   language: "TypeScript",
   dbStatus: { driver: "neon", envFileExists: true, ready: true, summary: "Neon (drizzle-orm/neon-http)" },
   schemaCapable: true,
+  authEnabled: false,
   endpoints: [
     {
       route: "users",
@@ -46,6 +47,10 @@ describe("server-config TUI", () => {
 
     const docFrame = renderTuiFrame(SNAPSHOT, { tab: "doctor", selectedIndex: 0 }, 100, 24);
     expect(docFrame).toContain("All endpoint & schema checks passed");
+
+    const projectFrame = renderTuiFrame(SNAPSHOT, { tab: "project", selectedIndex: 0 }, 100, 24);
+    expect(projectFrame).toContain("Auth: not configured");
+    expect(projectFrame).toContain("Vercel CLI");
   });
 
   it("clamps selection and cycles tabs cleanly", () => {
@@ -53,7 +58,8 @@ describe("server-config TUI", () => {
     expect(clampSelection(SNAPSHOT, { tab: "tables", selectedIndex: -3 }).selectedIndex).toBe(0);
     expect(nextTab("endpoints", 1)).toBe("tables");
     expect(nextTab("tables", 1)).toBe("doctor");
-    expect(nextTab("doctor", 1)).toBe("endpoints");
-    expect(nextTab("endpoints", -1)).toBe("doctor");
+    expect(nextTab("doctor", 1)).toBe("project");
+    expect(nextTab("project", 1)).toBe("endpoints");
+    expect(nextTab("endpoints", -1)).toBe("project");
   });
 });

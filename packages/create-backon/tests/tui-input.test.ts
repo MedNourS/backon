@@ -35,6 +35,7 @@ const snapshot: TuiSnapshot = {
   language: "TypeScript",
   dbStatus: { driver: "neon", envFileExists: true, ready: true, summary: "Neon" },
   schemaCapable: true,
+  authEnabled: false,
   endpoints: [{ route: "users", methods: [] }],
   tables: [],
   issues: [],
@@ -61,6 +62,7 @@ async function startTui(overrides: Partial<TuiActions> = {}) {
     addCrudFromTable: noop,
     generateClient: async () => "",
     generateDocs: async () => "",
+    addAuth: noop,
     ...overrides,
   };
 
@@ -172,6 +174,38 @@ describe("in-TUI server-config modals", () => {
     tui.press("q");
     await tui.done;
     expect(tui.hasExited()).toBe(true);
+  });
+
+  it("opens auth setup from the project tab and keeps mode selection inside the TUI", async () => {
+    let selectedMode: string | undefined;
+    const tui = await startTui({
+      addAuth: async (ui) => {
+        const mode = await ui.select({
+          message: "Authentication mode",
+          options: [
+            { value: "cookie", label: "Cookie" },
+            { value: "bearer", label: "Bearer token" },
+          ],
+        });
+        if (!ui.isCancel(mode)) selectedMode = mode;
+        return "Added bearer auth scaffold.";
+      },
+    });
+
+    tui.press("4");
+    await tick();
+    expect(tui.stdout.output).toContain("Project settings");
+    tui.press("a");
+    await tick();
+    expect(tui.stdout.output).toContain("Authentication mode");
+    tui.press("", { name: "down" });
+    tui.press("\r", { name: "return" });
+    await tick();
+    expect(selectedMode).toBe("bearer");
+    expect(tui.stdout.output).toContain("Added bearer auth scaffold.");
+
+    tui.press("q");
+    await tui.done;
   });
 
   it("guards busy async actions and redraws active modals cleanly on terminal resize", async () => {
