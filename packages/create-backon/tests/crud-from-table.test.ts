@@ -13,12 +13,29 @@ import { signJwt } from "../../backon/src/auth-core";
 import type { BackonContext } from "../../backon/src/index";
 
 const cleanupDirs: string[] = [];
+let backonBuild: Promise<void> | undefined;
 afterEach(async () => {
   while (cleanupDirs.length) {
     const dir = cleanupDirs.pop();
     if (dir) await rm(dir, { recursive: true, force: true });
   }
 });
+
+async function ensureBackonBuilt(): Promise<void> {
+  if (!backonBuild) {
+    backonBuild = (async () => {
+      const build = Bun.spawn(["bun", "run", "build"], {
+        cwd: resolve(import.meta.dir, "..", "..", "backon"),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const code = await build.exited;
+      const output = `${await new Response(build.stdout).text()}\n${await new Response(build.stderr).text()}`;
+      if (code !== 0) throw new Error(`Backon package build failed:\n${output}`);
+    })();
+  }
+  await backonBuild;
+}
 
 async function makeTmpDir(): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), "create-backon-crud-table-test-"));
@@ -27,6 +44,7 @@ async function makeTmpDir(): Promise<string> {
 }
 
 async function scaffoldOwnerCrud(framework: "hono" | "express", ownerScoped = false): Promise<string> {
+  await ensureBackonBuilt();
   const cwd = await makeTmpDir();
   const { root } = await generateProject(
     { projectName: ".", framework, language: "typescript", db: "neon", routes: [], copyEnv: false },
