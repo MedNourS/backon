@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeAll, describe, expect, it } from "bun:test";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -8,6 +8,18 @@ import { generateProject } from "../src/generate";
 import { addTable } from "../src/schema-edit";
 
 const cleanupDirs: string[] = [];
+beforeAll(async () => {
+  const packageRoot = resolve(import.meta.dir, "..", "..", "backon");
+  const build = Bun.spawn(["bun", "run", "build"], {
+    cwd: packageRoot,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const exitCode = await build.exited;
+  const output = `${await new Response(build.stdout).text()}\n${await new Response(build.stderr).text()}`;
+  if (exitCode !== 0) throw new Error(`backon build failed:\n${output}`);
+});
+
 afterEach(async () => {
   while (cleanupDirs.length) {
     const dir = cleanupDirs.pop();
