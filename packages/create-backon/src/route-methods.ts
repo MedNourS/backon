@@ -49,13 +49,14 @@ export async function detectMethodValidation(
   route: string,
   name: string,
   cwd: string = process.cwd()
-): Promise<{ needsBody: boolean; needsQuery: boolean }> {
+): Promise<{ needsBody: boolean; needsQuery: boolean; needsResponse: boolean }> {
   const { root, ext } = await detectProject(cwd);
   const controllerPath = join(root, "src/endpoints", route, `${route}.controller.${ext}`);
   const contents = await readFile(controllerPath, "utf-8");
   return {
     needsBody: contents.includes(`export const ${name}BodySchema`),
     needsQuery: contents.includes(`export const ${name}QuerySchema`),
+    needsResponse: contents.includes(`export const ${name}ResponseSchema`),
   };
 }
 

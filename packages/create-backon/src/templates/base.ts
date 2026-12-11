@@ -2,6 +2,17 @@ import type { Answers, DeployTarget, Framework, Language } from "../prompts";
 import { camelCase } from "./route";
 import { dbDependencies, dbDevDependencies, dbEnvVars, dbHasSchemaSupport, dbReadmeNote, dbTypeOnlyDevDependencies } from "./db";
 
+/**
+ * The backon version a scaffolded project depends on. Not "latest": the
+ * generated code uses features only newer versions have (response schemas,
+ * async rate-limit keys, ...), and "latest" resolves to whatever is on npm,
+ * which may be older than these templates. A project then fails to build on a
+ * type error nobody can trace back to a version. Pinned, a missing version
+ * fails at install with a message that says so. Raise this when the templates
+ * start using something new; a test keeps it in step with the backon package.
+ */
+export const BACKON_VERSION_RANGE = "^0.10.0";
+
 // renderIndexTs/renderAppTs/renderEndpointsIndex are intentionally NOT
 // language-aware: none of them contain TypeScript-only syntax (no type
 // annotations, no `import type`, no generics), so the exact same content is
@@ -347,10 +358,10 @@ function funcArgs(method${ann("any")}) {
   return args;
 }
 
-function typedFuncArgs(method${ann("any")}) {
+function typedFuncArgs(method${ann("any")}, aliasOf${ann("any")}) {
   const parts = paramNames(method.path).map((name) => name + ": string");
-  if (method.needsBody) parts.push("body: z.infer<typeof " + method.name + "BodySchema>");
-  if (method.needsQuery) parts.push("query: z.infer<typeof " + method.name + "QuerySchema>");
+  if (method.needsBody) parts.push("body: z.infer<typeof " + aliasOf(method.name + "BodySchema") + ">");
+  if (method.needsQuery) parts.push("query: z.infer<typeof " + aliasOf(method.name + "QuerySchema") + ">");
   return parts.join(", ");
 }
 
@@ -373,6 +384,7 @@ for (const route of routes) {
     name: m[3],
     needsBody: new RegExp("export\\\\s+const\\\\s+" + m[3] + "BodySchema\\\\b").test(controllerContents),
     needsQuery: new RegExp("export\\\\s+const\\\\s+" + m[3] + "QuerySchema\\\\b").test(controllerContents),
+    needsResponse: new RegExp("export\\\\s+const\\\\s+" + m[3] + "ResponseSchema\\\\b").test(controllerContents),
   }));
   if (methods.length > 0) groups.push({ route, methods });
 }
@@ -382,6 +394,18 @@ if (groups.length === 0) {
   process.exit(0);
 }
 
+const schemaCounts = new Map();
+for (const group of groups) {
+  for (const m of group.methods) {
+    if (m.needsBody) schemaCounts.set(m.name + "BodySchema", (schemaCounts.get(m.name + "BodySchema") || 0) + 1);
+    if (m.needsQuery) schemaCounts.set(m.name + "QuerySchema", (schemaCounts.get(m.name + "QuerySchema") || 0) + 1);
+    if (m.needsResponse) schemaCounts.set(m.name + "ResponseSchema", (schemaCounts.get(m.name + "ResponseSchema") || 0) + 1);
+  }
+}
+function localSchemaName(route${ann("string")}, schemaName${ann("string")}) {
+  return (schemaCounts.get(schemaName) || 0) > 1 ? camelCase(route) + "_" + schemaName : schemaName;
+}
+
 const importLines = [];
 if (TYPED) {
   importLines.push('import type { z } from "zod";');
@@ -389,8 +413,14 @@ if (TYPED) {
   for (const group of groups) {
     const names = [];
     for (const m of group.methods) {
-      if (m.needsBody) names.push(m.name + "BodySchema");
-      if (m.needsQuery) names.push(m.name + "QuerySchema");
+      for (const s of [
+        ...(m.needsBody ? [m.name + "BodySchema"] : []),
+        ...(m.needsQuery ? [m.name + "QuerySchema"] : []),
+        ...(m.needsResponse ? [m.name + "ResponseSchema"] : []),
+      ]) {
+        const local = localSchemaName(group.route, s);
+        names.push(local === s ? s : s + " as " + local);
+      }
     }
     if (names.length > 0) namesByModule.set("../src/endpoints/" + group.route + "/" + group.route + ".controller", names);
   }
@@ -424,11 +454,14 @@ const helperLines = [
 
 const groupBlocks = groups.map((group) => {
   const varName = camelCase(group.route) + "Api";
+  const aliasOf = (s${ann("string")}) => localSchemaName(group.route, s);
   const methodLines = group.methods.map((m) => {
-    const signature = TYPED ? typedFuncArgs(m) : funcArgs(m).join(", ");
-    const genericPrefix = TYPED ? "<T = unknown>" : "";
+    const signature = TYPED ? typedFuncArgs(m, aliasOf) : funcArgs(m).join(", ");
+    const hasResp = TYPED && m.needsResponse;
+    const responseType = hasResp ? "z.infer<typeof " + aliasOf(m.name + "ResponseSchema") + ">" : "T";
+    const genericPrefix = TYPED && !hasResp ? "<T = unknown>" : "";
 
-    let call = "request" + (TYPED ? "<T>" : "") + "(" + pathExpr(group.route, m);
+    let call = "request" + (TYPED ? "<" + responseType + ">" : "") + "(" + pathExpr(group.route, m);
     if (m.needsQuery) call += ' + "?" + new URLSearchParams(query' + (TYPED ? " as any" : "") + ").toString()";
 
     const initParts = [];
@@ -526,7 +559,7 @@ export function renderPackageJson(
   const dependencies: Record<string, string> =
     framework === "express"
       ? {
-          "@mednours/backon": "latest",
+          "@mednours/backon": BACKON_VERSION_RANGE,
           express: "^5.3.0",
           cors: "^2.8.5",
           helmet: "^8.0.0",
@@ -535,7 +568,7 @@ export function renderPackageJson(
           ...dbDependencies(db),
         }
       : {
-          "@mednours/backon": "latest",
+          "@mednours/backon": BACKON_VERSION_RANGE,
           hono: "^4.13.23",
           zod: "^4.6.7",
           ...dbDependencies(db),

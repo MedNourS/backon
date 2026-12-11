@@ -18,7 +18,7 @@ export interface RateLimitOptions {
    */
   trustProxy?: boolean;
   /** How to derive the bucket key from a request. Defaults to the caller's IP (see `trustProxy`). */
-  keyGenerator?: (c: Context<Env>) => string;
+  keyGenerator?: (c: Context<Env>) => string | Promise<string>;
 }
 
 const DEFAULT_WINDOW_MS = 60_000;
@@ -57,7 +57,8 @@ export function rateLimit(options: RateLimitOptions = {}) {
   const keyGenerator = options.keyGenerator ?? ((c) => defaultKey(c, trustProxy, warnSharedBucketOnce));
 
   return async function rateLimitMiddleware(c: Context<Env>, next: Next) {
-    const result = limiter.check(keyGenerator(c));
+    const key = await keyGenerator(c);
+    const result = limiter.check(key);
     if (!result.allowed) {
       c.header("Retry-After", String(Math.ceil(result.retryAfterMs / 1000)));
       throw new AppError(429, "rate_limited", "Too many requests", {

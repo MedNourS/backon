@@ -1,5 +1,6 @@
 export { createApp } from "./create-app";
 export type { CreateAppOptions } from "./create-app";
+export type { ResponseValidationMode } from "./response-validation-core";
 
 export { serve } from "./serve";
 

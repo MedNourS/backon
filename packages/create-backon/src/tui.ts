@@ -43,6 +43,7 @@ export interface TuiPromptUI {
     message: string;
     options: SelectOption<T>[];
     initialValue?: T;
+    preview?: string;
   }): Promise<T | symbol>;
   confirm(opts: { message: string; initialValue?: boolean }): Promise<boolean | symbol>;
   isCancel(value: unknown): value is symbol;
@@ -62,6 +63,7 @@ export type TuiModalState =
       message: string;
       options: SelectOption<string>[];
       selectedIndex: number;
+      preview?: string;
     }
   | {
       kind: "confirm";
@@ -85,6 +87,7 @@ export interface TuiActions {
   addJunctionTable: (tables: ParsedTable[], ui: TuiPromptUI) => Promise<string | void>;
   addColumn: (table: ParsedTable | undefined, tables: ParsedTable[], ui: TuiPromptUI) => Promise<string | void>;
   removeTable: (table: ParsedTable | undefined, tables: ParsedTable[], ui: TuiPromptUI) => Promise<string | void>;
+  addCrudFromTable: (table: ParsedTable | undefined, tables: ParsedTable[], ui: TuiPromptUI) => Promise<string | void>;
   generateClient: () => Promise<string>;
   generateDocs: () => Promise<string>;
 }
@@ -161,7 +164,7 @@ export function nextTab(current: TuiTab, delta: 1 | -1): TuiTab {
 }
 
 function renderModalBox(modal: TuiModalState, maxWidth: number, maxHeight: number): string[] {
-  const boxWidth = Math.max(40, Math.min(68, maxWidth));
+  const boxWidth = Math.max(40, Math.min(76, maxWidth));
   const innerWidth = boxWidth - 4;
   const borderColor = modal.kind === "error" ? ANSI_RED : ANSI_CYAN;
   const titleLabel = modal.kind === "error" ? " Error " : " server-config ";
@@ -194,6 +197,18 @@ function renderModalBox(modal: TuiModalState, maxWidth: number, maxHeight: numbe
   } else if (modal.kind === "select") {
     for (const line of wrapText(modal.message, innerWidth)) {
       contentLines.push(`${ANSI_BOLD}${line}${ANSI_RESET}`);
+    }
+    if (modal.preview) {
+      contentLines.push("");
+      const previewLines = modal.preview.split("\n");
+      const maxPreview = Math.max(3, Math.min(7, Math.floor(maxHeight * 0.35)));
+      const shownPreview = previewLines.slice(0, maxPreview);
+      for (const pLine of shownPreview) {
+        contentLines.push(`${ANSI_GREEN}${pLine}${ANSI_RESET}`);
+      }
+      if (previewLines.length > maxPreview) {
+        contentLines.push(`${ANSI_DIM}... (${previewLines.length - maxPreview} more lines)${ANSI_RESET}`);
+      }
     }
     contentLines.push("");
     const maxVisible = Math.max(4, maxHeight - contentLines.length - 5);
@@ -369,9 +384,9 @@ export function renderTuiFrame(
 
   const shortcuts =
     state.tab === "endpoints"
-      ? "[a] Add endpoint  [c] Add CRUD  [n] Add method  [m] Modify  [x] Rm method  [d] Rm endpoint"
+      ? "[a] Add  [t] From table  [c] CRUD  [n] Method  [m] Modify  [x] Rm method  [d] Rm"
       : state.tab === "tables"
-        ? "[a] Add table  [m] Junction (M:N)  [c] Add column  [d] Remove table"
+        ? "[a] Add table  [m] Junction (M:N)  [c] Add column  [g] CRUD route  [d] Rm table"
         : "[g] Generate client  [o] Generate docs  [r] Re-run doctor";
 
   const statusLine = state.statusMessage
@@ -488,7 +503,7 @@ export async function runServerConfigTui(
         };
         draw();
       }),
-    select: <T extends string>(opts: { message: string; options: SelectOption<T>[]; initialValue?: T }) =>
+    select: <T extends string>(opts: { message: string; options: SelectOption<T>[]; initialValue?: T; preview?: string }) =>
       new Promise<T | symbol>((resolve) => {
         if (opts.options.length === 0) {
           resolve(TUI_CANCEL);
@@ -500,6 +515,7 @@ export async function runServerConfigTui(
           message: opts.message,
           options: opts.options,
           selectedIndex: initialIdx,
+          preview: opts.preview,
         };
         activeModal = modal;
         onModalKey = (str, key) => {
@@ -640,6 +656,7 @@ export async function runServerConfigTui(
         } else if (state.tab === "endpoints") {
           const current = snapshot.endpoints[state.selectedIndex];
           if (str === "a") await runAction((ui) => actions.addEndpoint(ui));
+          else if (str === "t") await runAction((ui) => actions.addCrudFromTable(undefined, snapshot.tables, ui));
           else if (str === "d") await runAction((ui) => actions.removeEndpoint(current, ui));
           else if (str === "c") await runAction((ui) => actions.addCrud(current, ui));
           else if (str === "n") await runAction((ui) => actions.addMethod(current, ui));
@@ -651,6 +668,7 @@ export async function runServerConfigTui(
           if (str === "a") await runAction((ui) => actions.addTable(snapshot.tables, ui));
           else if (str === "m") await runAction((ui) => actions.addJunctionTable(snapshot.tables, ui));
           else if (str === "c") await runAction((ui) => actions.addColumn(current, snapshot.tables, ui));
+          else if (str === "g") await runAction((ui) => actions.addCrudFromTable(current, snapshot.tables, ui));
           else if (str === "d") await runAction((ui) => actions.removeTable(current, snapshot.tables, ui));
           return;
         } else if (state.tab === "doctor") {

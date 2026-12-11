@@ -1,5 +1,5 @@
 import { describe, expect, it, afterEach } from "bun:test";
-import { mkdir, mkdtemp, rm, unlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { generateProject } from "../src/generate";
@@ -18,6 +18,23 @@ async function makeTmpDir(): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), "create-backon-doctor-test-"));
   cleanupDirs.push(dir);
   return dir;
+}
+
+async function makeVercelProject(): Promise<string> {
+  const cwd = await makeTmpDir();
+  const { root } = await generateProject(
+    {
+      projectName: ".",
+      framework: "hono",
+      language: "typescript",
+      db: "none",
+      routes: [],
+      copyEnv: false,
+      deployTarget: "vercel",
+    },
+    cwd
+  );
+  return root;
 }
 
 describe("runDoctor", () => {
@@ -84,6 +101,97 @@ describe("runDoctor", () => {
     const { issues } = await runDoctor(root);
     expect(issues).toContainEqual(
       expect.objectContaining({ kind: "missing-file", route: "telemetry" })
+    );
+  });
+
+  it("reports no deployment issues for a healthy Vercel scaffold", async () => {
+    const root = await makeVercelProject();
+
+    const { issues } = await runDoctor(root);
+    expect(issues).toEqual([]);
+  });
+
+  it("flags a Vercel app entry that does not default-export the app", async () => {
+    const root = await makeVercelProject();
+    const appPath = join(root, "src/app.ts");
+    const app = await readFile(appPath, "utf-8");
+    await writeFile(appPath, app.replace("export default app;", ""));
+
+    const { issues } = await runDoctor(root);
+    expect(issues).toContainEqual(
+      expect.objectContaining({
+        kind: "vercel-default-export",
+        detail: expect.stringContaining("add `export default app;`"),
+      })
+    );
+  });
+
+  it("flags a Vercel app entry that calls serve()", async () => {
+    const root = await makeVercelProject();
+    const appPath = join(root, "src/app.ts");
+    await writeFile(appPath, `${await readFile(appPath, "utf-8")}\nserve(app);\n`);
+
+    const { issues } = await runDoctor(root);
+    expect(issues).toContainEqual(
+      expect.objectContaining({
+        kind: "vercel-serve",
+        detail: expect.stringContaining("remove that call"),
+      })
+    );
+  });
+
+  it("flags a missing vercel.json", async () => {
+    const root = await makeVercelProject();
+    await unlink(join(root, "vercel.json"));
+
+    const { issues } = await runDoctor(root);
+    expect(issues).toContainEqual(
+      expect.objectContaining({
+        kind: "vercel-config",
+        detail: expect.stringContaining("vercel.json is missing"),
+      })
+    );
+  });
+
+  it("flags process.env and requireEnv variables missing from .env.example", async () => {
+    const root = await makeVercelProject();
+    const appPath = join(root, "src/app.ts");
+    const app = await readFile(appPath, "utf-8");
+    await writeFile(
+      appPath,
+      `${app}
+const secret = process.env.DOCTOR_MISSING_SECRET;
+const env = requireEnv(z.object({ DOCTOR_MISSING_URL: z.string() }));
+`
+    );
+
+    const { issues } = await runDoctor(root);
+    expect(issues.filter((issue) => issue.kind === "vercel-env").map((issue) => issue.detail)).toEqual(
+      expect.arrayContaining([
+        expect.stringContaining("DOCTOR_MISSING_SECRET"),
+        expect.stringContaining("DOCTOR_MISSING_URL"),
+      ])
+    );
+  });
+
+  it("flags unresolved relative and #config imports in Vercel source files", async () => {
+    const root = await makeVercelProject();
+    const appPath = join(root, "src/app.ts");
+    const app = await readFile(appPath, "utf-8");
+    await writeFile(
+      appPath,
+      `${app}
+import { missing } from "./missing-module";
+import { missingConfig } from "#config/missing-module";
+`
+    );
+
+    const { issues } = await runDoctor(root);
+    expect(issues.filter((issue) => issue.kind === "vercel-import").map((issue) => issue.detail)).toEqual(
+      expect.arrayContaining([
+        expect.stringContaining('imports "./missing-module"'),
+        expect.stringContaining('imports "#config/missing-module"'),
+      ])
     );
   });
 

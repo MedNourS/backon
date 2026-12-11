@@ -22,6 +22,8 @@ import { removeMethod } from "./remove-method";
 import { detectDbStatus } from "./db-status";
 import { detectProject } from "./detect";
 import { addCrudMethods } from "./crud-scaffold";
+import { scaffoldCrudFromTable } from "./crud-from-table";
+import { toKebabCase } from "./prompts";
 import {
   detectMethodValidation,
   formatEndpointsDashboard,
@@ -49,6 +51,8 @@ import {
   type OnDeleteAction,
   type TableSpec,
 } from "./templates/schema";
+import { buildParamsInTui, buildSchemaInTui } from "./schema-builder";
+import type { ObjectSpec } from "./schema-spec";
 import { runServerConfigTui, type TuiPromptUI } from "./tui";
 
 const clackUI: TuiPromptUI = {
@@ -98,6 +102,33 @@ function logCrudResult(result: Awaited<ReturnType<typeof addCrudMethods>>): void
 }
 
 async function runAddRoute(args: string[]): Promise<void> {
+  const fromTableIdx = args.findIndex((a) => a === "--from-table" || a.startsWith("--from-table="));
+  if (fromTableIdx !== -1) {
+    const flag = args[fromTableIdx]!;
+    let tableArg = flag.includes("=") ? flag.split("=", 2)[1] : args[fromTableIdx + 1];
+    const skipIndices = new Set<number>([fromTableIdx]);
+    if (!flag.includes("=") && tableArg) skipIndices.add(fromTableIdx + 1);
+    const positional = args.filter((a, i) => !skipIndices.has(i) && a !== "--crud");
+    const routeArg = positional[0];
+    if (!tableArg) {
+      await requireSchemaSupport();
+      const tables = await readSchemaTables();
+      if (tables.length === 0) throw new Error("No tables in schema.ts yet — run `bun run add-table` first.");
+      const picked = await p.select({
+        message: "Generate CRUD route from which table?",
+        options: tables.map((t) => ({ value: t.identifier, label: t.identifier })),
+      });
+      if (p.isCancel(picked)) {
+        p.cancel("Cancelled.");
+        process.exit(0);
+      }
+      tableArg = picked;
+    }
+    const res = await scaffoldCrudFromTable(tableArg, routeArg);
+    p.log.success(`Generated Drizzle CRUD route /${res.route} from table "${res.table}" in ${res.root}`);
+    return;
+  }
+
   const crudFlagIndex = args.indexOf("--crud");
   const withCrud = crudFlagIndex !== -1;
   const positional = withCrud ? args.filter((_, i) => i !== crudFlagIndex) : args;
@@ -910,6 +941,65 @@ async function serverConfigRemoveEndpoint(
   return `Removed endpoint /${route}`;
 }
 
+async function collectMethodSchemas(
+  name: string,
+  path: string,
+  verb: HttpVerb,
+  defaults: { needsBody?: boolean; needsQuery?: boolean; needsResponse?: boolean },
+  ui: TuiPromptUI
+): Promise<Omit<MethodSpec, "verb" | "path" | "name"> | null> {
+  const pathParams = paramNamesFromPath(path);
+  let paramsSpec: ObjectSpec | undefined;
+  if (pathParams.length > 0) {
+    const customParams = await ui.confirm({
+      message: `Configure path param types (${pathParams.join(", ")}) instead of default string?`,
+      initialValue: false,
+    });
+    if (ui.isCancel(customParams)) return null;
+    if (customParams) {
+      const built = await buildParamsInTui(pathParams, ui);
+      if (!built) return null;
+      paramsSpec = built;
+    }
+  }
+
+  let needsBody = false;
+  let bodySpec: ObjectSpec | undefined;
+  if (verb === "post" || verb === "put" || verb === "patch") {
+    const answer = await ui.confirm({ message: "Validate a request body?", initialValue: defaults.needsBody ?? true });
+    if (ui.isCancel(answer)) return null;
+    needsBody = answer;
+    if (needsBody) {
+      const buildNow = await ui.confirm({ message: "Build body schema fields now?", initialValue: false });
+      if (ui.isCancel(buildNow)) return null;
+      if (buildNow) bodySpec = (await buildSchemaInTui("body", `${name}BodySchema`, ui)) ?? undefined;
+    }
+  }
+
+  const needsQuery = await ui.confirm({ message: "Validate query params?", initialValue: defaults.needsQuery ?? false });
+  if (ui.isCancel(needsQuery)) return null;
+  let querySpec: ObjectSpec | undefined;
+  if (needsQuery) {
+    const buildNow = await ui.confirm({ message: "Build query schema fields now?", initialValue: false });
+    if (ui.isCancel(buildNow)) return null;
+    if (buildNow) querySpec = (await buildSchemaInTui("query", `${name}QuerySchema`, ui)) ?? undefined;
+  }
+
+  const needsResponse = await ui.confirm({
+    message: "Add a response schema (docs, typed client & validation)?",
+    initialValue: defaults.needsResponse ?? false,
+  });
+  if (ui.isCancel(needsResponse)) return null;
+  let responseSpec: ObjectSpec | undefined;
+  if (needsResponse) {
+    const buildNow = await ui.confirm({ message: "Build response schema fields now?", initialValue: false });
+    if (ui.isCancel(buildNow)) return null;
+    if (buildNow) responseSpec = (await buildSchemaInTui("response", `${name}ResponseSchema`, ui)) ?? undefined;
+  }
+
+  return { needsBody, needsQuery, needsResponse, paramsSpec, bodySpec, querySpec, responseSpec };
+}
+
 async function serverConfigAddMethod(
   summaries: EndpointSummary[],
   preferred?: EndpointSummary,
@@ -973,17 +1063,10 @@ async function serverConfigAddMethod(
   });
   if (ui.isCancel(name)) return "Cancelled.";
 
-  let needsBody = false;
-  if (verb === "post" || verb === "put" || verb === "patch") {
-    const answer = await ui.confirm({ message: "Validate a request body?", initialValue: true });
-    if (ui.isCancel(answer)) return "Cancelled.";
-    needsBody = answer;
-  }
+  const schemas = await collectMethodSchemas(name, path, verb, { needsBody: true, needsQuery: false, needsResponse: false }, ui);
+  if (!schemas) return "Cancelled.";
 
-  const needsQuery = await ui.confirm({ message: "Validate query params?", initialValue: false });
-  if (ui.isCancel(needsQuery)) return "Cancelled.";
-
-  const spec: MethodSpec = { verb, path, name, needsBody, needsQuery };
+  const spec: MethodSpec = { verb, path, name, ...schemas };
   await addMethod(route, spec);
   return `Added ${verb.toUpperCase()} /${route}${path === "/" ? "" : path} → ${name}()`;
 }
@@ -1059,7 +1142,10 @@ async function serverConfigModifyMethod(
   const old = await selectMethod(endpoint, `Modify which method on /${endpoint.route}?`, ui);
   if (!old) return "Cancelled.";
 
-  const { needsBody: oldNeedsBody, needsQuery: oldNeedsQuery } = await detectMethodValidation(endpoint.route, old.name);
+  const { needsBody: oldNeedsBody, needsQuery: oldNeedsQuery, needsResponse: oldNeedsResponse } = await detectMethodValidation(
+    endpoint.route,
+    old.name
+  );
   const others = endpoint.methods.filter((m) => m !== old);
 
   const verb = await ui.select({
@@ -1093,15 +1179,14 @@ async function serverConfigModifyMethod(
   });
   if (ui.isCancel(name)) return "Cancelled.";
 
-  let needsBody = false;
-  if (verb === "post" || verb === "put" || verb === "patch") {
-    const answer = await ui.confirm({ message: "Validate a request body?", initialValue: oldNeedsBody });
-    if (ui.isCancel(answer)) return "Cancelled.";
-    needsBody = answer;
-  }
-
-  const needsQuery = await ui.confirm({ message: "Validate query params?", initialValue: oldNeedsQuery });
-  if (ui.isCancel(needsQuery)) return "Cancelled.";
+  const schemas = await collectMethodSchemas(
+    name,
+    path,
+    verb,
+    { needsBody: oldNeedsBody, needsQuery: oldNeedsQuery, needsResponse: oldNeedsResponse },
+    ui
+  );
+  if (!schemas) return "Cancelled.";
 
   const proceed = await ui.confirm({
     message: `Apply changes to ${old.verb.toUpperCase()} ${old.path} (${old.name})? This regenerates its controller/service stubs.`,
@@ -1110,8 +1195,40 @@ async function serverConfigModifyMethod(
   if (ui.isCancel(proceed) || !proceed) return "Cancelled.";
 
   await removeMethod(endpoint.route, old.verb, old.path);
-  await addMethod(endpoint.route, { verb, path, name, needsBody, needsQuery });
+  await addMethod(endpoint.route, { verb, path, name, ...schemas });
   return `Updated ${old.verb.toUpperCase()} ${old.path} → ${verb.toUpperCase()} ${path} (${name})`;
+}
+
+async function serverConfigCrudFromTable(
+  tables: ParsedTable[],
+  forcedTable?: ParsedTable,
+  ui: TuiPromptUI = clackUI
+): Promise<string> {
+  await requireSchemaSupport();
+  const usable = tables.filter((t) => t.columns.some((c) => c.key === "id"));
+  if (usable.length === 0) return "No tables with an id column yet — add a table first.";
+
+  let table = forcedTable && forcedTable.columns.some((c) => c.key === "id") ? forcedTable : undefined;
+  if (!table) {
+    const picked = await ui.select({
+      message: "Generate Drizzle CRUD endpoint from which table?",
+      options: usable.map((t) => ({ value: t.identifier, label: `${t.identifier} (${t.sqlName})` })),
+    });
+    if (ui.isCancel(picked)) return "Cancelled.";
+    table = usable.find((t) => t.identifier === picked);
+  }
+  if (!table) return "Cancelled.";
+
+  const defaultRoute = toKebabCase(table.identifier);
+  const routeName = await ui.text({
+    message: `Endpoint route name for "${table.identifier}"`,
+    initialValue: defaultRoute,
+    validate: (v) => (!v ? "Required." : undefined),
+  });
+  if (ui.isCancel(routeName)) return "Cancelled.";
+
+  const res = await scaffoldCrudFromTable(table.identifier, routeName);
+  return `Generated Drizzle CRUD /${res.route} from table "${res.table}"`;
 }
 
 async function runServerConfig(): Promise<void> {
@@ -1163,6 +1280,7 @@ async function runServerConfig(): Promise<void> {
         await requireSchemaSupport();
         return serverConfigRemoveTable(tables, tbl, ui);
       },
+      addCrudFromTable: (tbl, tables, ui) => serverConfigCrudFromTable(tables, tbl, ui),
       generateClient: async () => {
         const { root, ext } = await detectProject();
         const res = spawnSync("bun", ["run", `scripts/generate-client.${ext}`], { cwd: root, encoding: "utf-8" });
@@ -1197,6 +1315,7 @@ async function runServerConfig(): Promise<void> {
       message: "What do you want to do?",
       options: [
         { value: "add-endpoint", label: "Add a new endpoint" },
+        { value: "crud-from-table", label: "Generate Drizzle CRUD endpoint from a table" },
         { value: "remove-endpoint", label: "Remove an endpoint" },
         { value: "add-method", label: "Add a method" },
         { value: "remove-method", label: "Remove a method" },
@@ -1215,6 +1334,9 @@ async function runServerConfig(): Promise<void> {
       switch (action) {
         case "add-endpoint":
           result = await serverConfigAddEndpoint(clackUI);
+          break;
+        case "crud-from-table":
+          if (await ensureSchemaSupport()) result = await serverConfigCrudFromTable(await readSchemaTables(), undefined, clackUI);
           break;
         case "remove-endpoint":
           result = await serverConfigRemoveEndpoint(summaries, undefined, clackUI);

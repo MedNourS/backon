@@ -3,8 +3,9 @@ import { secureHeaders } from "hono/secure-headers";
 import { cors } from "hono/cors";
 import { compress } from "hono/compress";
 import { bodyLimit } from "hono/body-limit";
-import { AppError } from "./error";
+import { AppError, appErrorFromDatabase } from "./error";
 import { logger, requestLogger } from "./logger";
+import { isResponseValidationMode, type ResponseValidationMode } from "./response-validation-core";
 import type { Env } from "./types";
 
 export interface CreateAppOptions {
@@ -24,6 +25,15 @@ export interface CreateAppOptions {
    * because backon uses an explicit allowlist, never `*`.
    */
   credentials?: boolean;
+  /**
+   * What defineRoute() does when a response doesn't match its `response`
+   * schema: "strict" fails the request with a 500, "warn" logs it and sends
+   * the response anyway, "strip" sends only the fields the schema lists, and
+   * "off" skips the check. Defaults to "strict" outside production and "off"
+   * in production; the BACKON_VALIDATE_RESPONSES environment variable can
+   * change that default.
+   */
+  validateResponses?: ResponseValidationMode;
 }
 
 const DEFAULT_BODY_LIMIT_BYTES = 1024 * 1024; // 1mb
@@ -46,6 +56,17 @@ function resolveAllowedOrigins(options: CreateAppOptions): string[] {
  */
 export function createApp(options: CreateAppOptions = {}) {
   const app = new Hono<Env>();
+
+  if (options.validateResponses !== undefined && !isResponseValidationMode(options.validateResponses)) {
+    throw new Error(`createApp: validateResponses must be "strict", "warn", "strip" or "off", got ${JSON.stringify(options.validateResponses)}`);
+  }
+  const validateResponses = options.validateResponses;
+  if (validateResponses) {
+    app.use("*", async (c, next) => {
+      c.set("validateResponses", validateResponses);
+      await next();
+    });
+  }
 
   app.use("*", requestLogger);
   app.use("*", secureHeaders());
@@ -86,11 +107,12 @@ export function createApp(options: CreateAppOptions = {}) {
   app.get("/health", (c) => c.json({ status: "ok" }));
 
   app.onError((err, c) => {
-    if (err instanceof AppError) {
-      logger.warn({ requestId: c.get("requestId"), code: err.code, details: err.details }, err.message);
+    const expected = err instanceof AppError ? err : appErrorFromDatabase(err);
+    if (expected) {
+      logger.warn({ requestId: c.get("requestId"), code: expected.code, details: expected.details }, expected.message);
       return c.json(
-        { error: { code: err.code, message: err.message, details: err.details } },
-        err.statusCode as any
+        { error: { code: expected.code, message: expected.message, details: expected.details } },
+        expected.statusCode as any
       );
     }
 
