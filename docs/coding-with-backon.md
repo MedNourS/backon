@@ -12,9 +12,8 @@ write with, once the CLI's job is done.
 
 ## The building blocks
 
-Everything below is real, current backon 0.3.0 API — read straight from
-`packages/backon/src`, not recalled from memory, and every code sample in
-this document has actually been run against the published package.
+Everything below reflects backon 0.10.0 and the implementation in
+`packages/backon/src`.
 
 ### `createApp()`
 
@@ -24,6 +23,8 @@ import { createApp } from "@mednours/backon"; // or "@mednours/backon/express"
 const app = createApp({
   allowedOrigins: ["https://example.com"], // optional — defaults to ALLOWED_ORIGINS env var, closed if unset
   bodyLimitBytes: 2 * 1024 * 1024,          // optional — defaults to 1mb
+  credentials: true,                         // optional — defaults to false
+  validateResponses: "warn",                 // optional — see modes below
 });
 ```
 
@@ -31,6 +32,15 @@ Wires, in order: request logging, secure headers, CORS (allowlist, closed by
 default — nothing gets through until an origin is set), response
 compression, a body size cap, a `/health` route, and a central error
 handler. All of that runs before any project-specific middleware and routes.
+
+`credentials` enables cross-origin cookies; pair it with an explicit
+`allowedOrigins` list and `credentials: "include"` in browser fetches.
+`validateResponses` controls response-schema mismatches: `"strict"` returns
+a 500, `"warn"` logs and sends the response, `"strip"` sends the parsed
+schema output, and `"off"` skips validation. The default is `"strict"`
+outside production and `"off"` in production. `BACKON_VALIDATE_RESPONSES`
+can set any of those four values as the default for routes without an
+explicit `createApp` setting.
 
 One real difference between the two engines, worth knowing when not using
 `serve()`: Hono's `createApp()` registers its error handler immediately,
@@ -45,13 +55,15 @@ after every route.
 
 ### `defineRoute(schema, handler)`
 
-The actual validation layer. `schema` is three optional Zod schemas:
+The actual validation layer. `schema` accepts optional request and response schemas:
 
 ```ts
 export interface RouteSchema<B, Q, P> {
   body?: ZodType<B>;
   query?: ZodType<Q>;
   params?: ZodType<P>;
+  response?: ZodType;
+  responseStatus?: number;
 }
 ```
 
@@ -78,6 +90,21 @@ A bad body actually returns:
 
 ```json
 {"error":{"code":"invalid_body","message":"Request body failed validation","details":{"formErrors":[],"fieldErrors":{"title":["Required"]}}}}
+```
+
+`response` documents and validates successful JSON responses.
+`responseStatus` changes the status code used in OpenAPI (default `200`); it
+does not set the runtime status, which the handler must still return:
+
+```ts
+const createNoteWithResponse = defineRoute(
+  {
+    body: z.object({ title: z.string().min(1) }),
+    response: z.object({ id: z.uuid(), title: z.string() }),
+    responseStatus: 201,
+  },
+  async (c, { body }) => c.json({ id: crypto.randomUUID(), title: body.title }, 201)
+);
 ```
 
 ### `BackonContext`
@@ -141,6 +168,10 @@ Anything that *isn't* an `AppError` (a real exception, a bug) gets logged at
 error level and turned into a generic `{"error":{"code":"internal_error",...}}`
 500 — internals never leak to the client by accident.
 
+PostgreSQL unique and foreign-key constraint violations become 409 responses
+(`"conflict"` and `"invalid_reference"` respectively). Other database
+errors remain generic 500s.
+
 ### `requireEnv(schema)`
 
 Validates `process.env` once, at startup, against a Zod schema. Typically in
@@ -183,6 +214,20 @@ verification only — issuing tokens (login, refresh, revocation) is
 deliberately left to the consuming project, since that's genuinely
 project-specific.
 
+Issue tokens with `signJwt`. It sets a seven-day expiry by default; pass
+`expiresInSeconds: null` for a token without an expiry. A supplied
+`payload.exp` takes precedence.
+
+```ts
+import { signJwt } from "@mednours/backon";
+
+const token = await signJwt({ sub: String(user.id) }, { secret: process.env.JWT_SECRET! });
+const neverExpires = await signJwt({ sub: String(user.id) }, {
+  secret: process.env.JWT_SECRET!,
+  expiresInSeconds: null,
+});
+```
+
 ### `rateLimit(options)`
 
 In-memory token-bucket limiter, applied the same way:
@@ -202,6 +247,26 @@ third returns `429` with a `Retry-After` header. Per-process state: resets
 on restart, doesn't share counts across multiple instances. Fine for one
 long-running server; swap in something Redis-backed for anything
 horizontally scaled.
+
+Behind a reverse proxy that sets or overwrites client IP headers, set
+`trustProxy: true` to key the default bucket by that address:
+
+```ts
+rateLimit({ trustProxy: true });
+```
+
+Hono's `keyGenerator` may be asynchronous. Clone the request before reading
+its body so the route handler can read it afterward. The Express adapter's
+`keyGenerator` is synchronous.
+
+```ts
+rateLimit({
+  keyGenerator: async (c) => {
+    const body = await c.req.raw.clone().json() as { userId?: string };
+    return body.userId ?? "anonymous";
+  },
+});
+```
 
 ### `defineWebSocket(handlers)`
 
@@ -270,11 +335,22 @@ Parses a `multipart/form-data` request, validating each file against
 app.post(
   "/avatar",
   defineUpload(
-    { maxFileSizeBytes: 2 * 1024 * 1024, allowedMimeTypes: ["image/png", "image/jpeg"] },
+    {
+      maxBodyBytes: 3 * 1024 * 1024,
+      maxFileSizeBytes: 2 * 1024 * 1024,
+      allowedMimeTypes: ["image/png", "image/jpeg"],
+      requiredFields: ["avatar"],
+    },
     async (c, { files }) => c.json({ uploaded: files.avatar.length })
   )
 );
 ```
+
+`maxBodyBytes` caps the full multipart request before parsing; it defaults
+to 10mb. `requiredFields` returns a 400 `missing_file` if a listed field has
+no uploaded file. PNG, JPEG, GIF, and WebP declarations are checked against
+the file's leading bytes; a mismatch is rejected even when the declared MIME
+type is allowed.
 
 `files.avatar` is always an array, even for a single file — multiple files
 uploaded under the same field name all land in that field's array. MIME
@@ -289,6 +365,9 @@ in-memory storage — nothing written to disk, since the handler decides what
 happens to the data — because Express has no built-in multipart parser the
 way Hono's `c.req.parseBody()` is. `multer` is an optional peer dependency,
 only required when `defineUpload` is actually used.
+The Hono adapter counts actual request bytes against `maxBodyBytes`.
+Express rejects a declared `Content-Length` above the limit and uses
+`maxBodyBytes` as the per-file Multer limit when `maxFileSizeBytes` is unset.
 
 ### `generateOpenApiSpec(app)` / `serveApiDocs(app, path, options)`
 

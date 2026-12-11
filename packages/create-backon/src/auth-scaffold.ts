@@ -228,10 +228,6 @@ function renderAuthController(project: DetectedProject, mode: AuthMode): string 
 function renderAuthRoutes(project: DetectedProject, mode: AuthMode): string {
   const isExpress = project.framework === "express";
   const backonImport = isExpress ? "@mednours/backon/express" : "@mednours/backon";
-  const authOptions =
-    mode === "cookie"
-      ? `{\n    secret: process.env.JWT_SECRET ?? "",\n    cookieName: "authToken",\n    cookieSecret: process.env.COOKIE_SECRET ?? "",\n  }`
-      : `{ secret: process.env.JWT_SECRET ?? "" }`;
 
   const loginRateLimit = isExpress
     ? `const loginLimiter = rateLimit({\n  windowMs: 60_000,\n  max: 10,\n  keyGenerator: (req) => {\n    const email = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";\n    return email || req.ip || "unknown";\n  },\n});`
@@ -239,13 +235,13 @@ function renderAuthRoutes(project: DetectedProject, mode: AuthMode): string {
 
   if (isExpress) {
     return [
-      `import { rateLimit, requireAuth, Router } from "${backonImport}";`,
+      `import { rateLimit, Router } from "${backonImport}";`,
       'import * as controller from "./auth.controller";',
+      'import { protect } from "../../middleware/auth.middleware";',
       "",
       "export const authRoutes = Router();",
       "",
       loginRateLimit,
-      "const protect = requireAuth(" + authOptions + ");",
       "",
       'authRoutes.post("/register", controller.register);',
       'authRoutes.post("/login", loginLimiter, controller.login);',
@@ -259,13 +255,13 @@ function renderAuthRoutes(project: DetectedProject, mode: AuthMode): string {
   const typeImport = project.language === "typescript" ? ", type Env" : "";
 
   return [
-    `import { Hono, rateLimit, requireAuth${typeImport} } from "${backonImport}";`,
+    `import { Hono, rateLimit${typeImport} } from "${backonImport}";`,
     'import * as controller from "./auth.controller";',
+    'import { protect } from "../../middleware/auth.middleware";',
     "",
     `export const authRoutes = ${honoType};`,
     "",
     loginRateLimit,
-    "const protect = requireAuth(" + authOptions + ");",
     "",
     'authRoutes.post("/register", controller.register);',
     'authRoutes.post("/login", loginLimiter, controller.login);',
@@ -273,6 +269,19 @@ function renderAuthRoutes(project: DetectedProject, mode: AuthMode): string {
     'authRoutes.get("/me", protect, controller.me);',
     "",
   ].join("\n");
+}
+
+function renderAuthMiddleware(project: DetectedProject, mode: AuthMode): string {
+  const backonImport = project.framework === "express" ? "@mednours/backon/express" : "@mednours/backon";
+  const options =
+    mode === "cookie"
+      ? `{\n  secret: process.env.JWT_SECRET ?? "",\n  cookieName: "authToken",\n  cookieSecret: process.env.COOKIE_SECRET ?? "",\n}`
+      : `{ secret: process.env.JWT_SECRET ?? "" }`;
+
+  return `import { requireAuth } from "${backonImport}";
+
+export const protect = requireAuth(${options});
+`;
 }
 
 function renderAuthServices(project: DetectedProject): string {
@@ -400,13 +409,16 @@ export async function scaffoldAuth(
   const controllerPath = join(routeDir, `auth.controller.${project.ext}`);
   const routesPath = join(routeDir, `auth.routes.${project.ext}`);
   const servicesPath = join(routeDir, `auth.services.${project.ext}`);
+  const middlewarePath = join(project.root, "src/middleware", `auth.middleware.${project.ext}`);
+  await mkdir(dirname(middlewarePath), { recursive: true });
 
   const writes: Array<Promise<void>> = [
     writeFile(controllerPath, renderAuthController(project, mode)),
     writeFile(routesPath, renderAuthRoutes(project, mode)),
     writeFile(servicesPath, renderAuthServices(project)),
+    writeFile(middlewarePath, renderAuthMiddleware(project, mode)),
   ];
-  const filesWritten = [controllerPath, routesPath, servicesPath];
+  const filesWritten = [controllerPath, routesPath, servicesPath, middlewarePath];
   if (writePassword) {
     writes.push(writeFile(passwordPath, renderPasswordHelper(project.language)));
     filesWritten.push(passwordPath);

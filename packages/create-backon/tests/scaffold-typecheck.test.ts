@@ -63,6 +63,16 @@ async function typecheck(root: string): Promise<{ exitCode: number; output: stri
 }
 
 describe("a project scaffolded with auth, a table and CRUD", () => {
+  it("writes shared auth middleware and imports it from auth.routes", async () => {
+    const root = await scaffoldFullProject("hono", "cookie");
+    const middleware = await readFile(join(root, "src/middleware/auth.middleware.ts"), "utf-8");
+    const routes = await readFile(join(root, "src/endpoints/auth/auth.routes.ts"), "utf-8");
+
+    expect(middleware).toContain('export const protect = requireAuth({');
+    expect(routes).toContain('import { protect } from "../../middleware/auth.middleware";');
+    expect(routes).not.toContain("const protect = requireAuth(");
+  });
+
   it.each([
     ["hono", "cookie"],
     ["hono", "bearer"],

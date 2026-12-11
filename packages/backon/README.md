@@ -41,6 +41,31 @@ await serve(app);
 - An auto-registered `GET /health`
 - A central error handler: throw `AppError(statusCode, code, message, details?)` for expected failures, anything else becomes a generic 500 with internals never leaked to the client
 
+PostgreSQL unique and foreign-key constraint violations are mapped to 409
+responses: unique conflicts use code `"conflict"` and invalid references
+use `"invalid_reference"`. Other database errors remain generic 500s.
+
+`validateResponses` checks successful JSON responses against a route's
+`response` schema. It defaults to `"strict"` outside production and `"off"` in
+production. Set `BACKON_VALIDATE_RESPONSES` to `"strict"`, `"warn"`,
+`"strip"`, or `"off"` to override the default. Strict mode returns a 500
+when a response does not match; warn mode logs and sends it; strip mode
+sends the schema-parsed output; off skips validation.
+
+```ts
+const app = createApp({ validateResponses: "warn" });
+```
+
+For cross-origin cookie requests, set an explicit origin allowlist and enable
+credentials. Frontend fetches must also use `credentials: "include"`.
+
+```ts
+const app = createApp({
+  allowedOrigins: ["https://app.example.com"],
+  credentials: true,
+});
+```
+
 ## `defineRoute(schema, handler)`
 
 Validates `body`/`query`/`params` against Zod schemas before the handler runs, and hands the handler already-parsed, typed data. On failure it throws `AppError(400, "invalid_body" | "invalid_query" | "invalid_params", ...)` with the Zod error attached as `details`, caught automatically by `createApp()`'s error handler.
@@ -51,6 +76,20 @@ app.post(
   defineRoute({ body: z.object({ name: z.string() }) }, async (c, { body }) => {
     return c.json({ id: crypto.randomUUID(), name: body.name }, 201);
   })
+);
+```
+
+Pass `response` to document and validate a successful JSON response.
+`responseStatus` controls the status shown in OpenAPI (default `200`); the
+handler still sets the actual response status.
+
+```ts
+app.post(
+  "/users",
+  defineRoute(
+    { response: z.object({ id: z.uuid() }), responseStatus: 201 },
+    (c) => c.json({ id: crypto.randomUUID() }, 201)
+  )
 );
 ```
 
@@ -107,6 +146,20 @@ app.use("/api/*", requireAuth({ secret: process.env.JWT_SECRET! }));
 app.get("/api/me", (c) => c.json({ auth: c.get("auth") }));
 ```
 
+Use `signJwt` to issue tokens for `requireAuth`. Tokens expire after seven
+days by default. Pass `expiresInSeconds: null` only when a non-expiring token
+is intentional; an existing `payload.exp` is kept as-is.
+
+```ts
+import { signJwt } from "@mednours/backon";
+
+const token = await signJwt({ sub: String(user.id) }, { secret: process.env.JWT_SECRET! });
+const nonExpiringToken = await signJwt({ sub: String(user.id) }, {
+  secret: process.env.JWT_SECRET!,
+  expiresInSeconds: null,
+});
+```
+
 ## `rateLimit(options)`
 
 In-memory token-bucket rate limiter. Throws `AppError(429, "rate_limited", ...)` once a key exceeds `max` requests within `windowMs`, with a `Retry-After` header set to when the window resets. Defaults to 60 requests per minute, keyed by the caller's IP; override either with `options`.
@@ -117,6 +170,27 @@ In-memory token-bucket rate limiter. Throws `AppError(429, "rate_limited", ...)`
 import { rateLimit } from "@mednours/backon";
 
 app.use("/auth/login", rateLimit({ windowMs: 60_000, max: 5 })); // tighter limit on a login route
+```
+
+Behind a reverse proxy that sets or overwrites client IP headers, opt in to
+using those headers for the default key. Do not enable this for direct
+client connections.
+
+```ts
+app.use("/api/*", rateLimit({ trustProxy: true }));
+```
+
+On Hono, `keyGenerator` can be asynchronous. Clone the request before
+reading its body so the route handler can read it afterward. The Express
+adapter's `keyGenerator` is synchronous.
+
+```ts
+app.use("/api/*", rateLimit({
+  keyGenerator: async (c) => {
+    const body = await c.req.raw.clone().json() as { userId?: string };
+    return body.userId ?? "anonymous";
+  },
+}));
 ```
 
 ## `defineWebSocket(handlers)`
@@ -163,13 +237,28 @@ Parses a `multipart/form-data` request, validating each file against `maxFileSiz
 app.post(
   "/avatar",
   defineUpload(
-    { maxFileSizeBytes: 2 * 1024 * 1024, allowedMimeTypes: ["image/png", "image/jpeg"] },
+    {
+      maxBodyBytes: 3 * 1024 * 1024,
+      maxFileSizeBytes: 2 * 1024 * 1024,
+      allowedMimeTypes: ["image/png", "image/jpeg"],
+      requiredFields: ["avatar"],
+    },
     async (c, { files }) => c.json({ uploaded: files.avatar.length })
   )
 );
 ```
 
+`maxBodyBytes` caps the whole multipart request before parsing (default
+10mb); `requiredFields` returns a 400 `missing_file` if a listed file field
+is absent. Declared PNG, JPEG, GIF, and WebP types are also checked against
+the file's leading bytes, so renaming other content to an image type is
+rejected.
+
 On Express, this is built on `multer` with in-memory storage (never written to disk — the handler decides what happens to the data), since Express has no built-in multipart parser the way Hono's `c.req.parseBody()` is. `multer` is an optional peer dependency, only required when `defineUpload` is actually used.
+
+The Hono adapter counts the actual request bytes against `maxBodyBytes`.
+Express rejects a declared `Content-Length` above the limit and uses
+`maxBodyBytes` as its per-file Multer limit when `maxFileSizeBytes` is unset.
 
 ## `generateOpenApiSpec(app)` / `serveApiDocs(app, path, options)`
 

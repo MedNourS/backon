@@ -1,7 +1,7 @@
 Repo context for every task:
 - Two Bun monorepos under fullon/: backon (packages/backon = runtime, packages/create-backon = scaffolding CLI + TUI) and fronton (packages/fronton = Vite plugins/client helpers, packages/create-fronton = scaffolder).
 - Use Bun only (bun install, bun test, bun run). Never npm, yarn or pnpm.
-- Verify with: cd fullon && ./scripts/fullon.sh check (typecheck, build, tests for both repos). Run it before you say you are done and paste any failures.
+- Verify with: bun run check at the repo root (typecheck, build, tests). Run it before you say you are done and paste any failures.
 - Do NOT run git commit or git push. Stage nothing. At the end, list the files you changed and give me the exact git commands to run.
 - Before creating any file, list the directory and grep for an existing implementation. Never overwrite a file you did not read first. Extend what exists.
 - Zod is v4: use z.uuid(), z.email(), z.int(), z.stringbool(), z.iso.datetime(). Hono is the default framework; the Express adapter (packages/backon/src/express) must keep the same behavior.
