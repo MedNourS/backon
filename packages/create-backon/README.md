@@ -224,7 +224,13 @@ bun run server-config
 
 or `bunx create-backon server-config`. The interactive alternative to
 running `add-route`/`add-method`/`remove-route` individually — opens with
-the same endpoint dashboard `project` shows, then a menu: add a new
+the same endpoint dashboard `project` shows and provides Endpoints, Tables,
+Doctor, and Project tabs. The Endpoints and Tables tabs add, modify, and
+remove route methods and schema; Doctor runs checks and generates the API
+client/docs. The Project tab reports framework, language, database, and auth
+status and can scaffold cookie or bearer authentication. On non-TTY
+terminals, the same actions are available from a prompt menu. The command can
+add a new
 endpoint (with the same "scaffold standard CRUD methods now?" prompt
 `add-route` offers), remove one, add a method, remove a method, or modify a method
 (change its path, name, or body/query validation in place — the one thing
@@ -333,12 +339,61 @@ In TypeScript projects, each generated function's body/query parameters
 are typed via `z.infer<typeof theSchema>` against the schema the
 controller already exports — imported by type, not re-declared, so the
 client's argument types can't drift from what `defineRoute()` actually
-validates. Response shape is deliberately not claimed beyond an optional
-`<T = unknown>` generic per call (`usersApi.list<User[]>()`) — backon
-doesn't validate responses, so nothing here pretends to know a shape it
-can't verify. JavaScript projects get the same functions with no type
-annotations. `client/` is a build artifact like `openapi.json`/`docs.html`,
-not source, so it's in the generated `.gitignore` by default.
+validates. When a controller exports a `*ResponseSchema`, the client's
+return type is inferred from that schema; routes without one keep an
+optional `<T = unknown>` generic (`usersApi.list<User[]>()`). JavaScript
+projects get the same functions with no type annotations. `client/` is a
+build artifact like `openapi.json`/`docs.html`, not source, so it's in the
+generated `.gitignore` by default.
+
+## Generating CRUD routes from a database table
+
+On a Neon or Postgres project, `bun run add-route --from-table posts`
+generates a CRUD endpoint from the Drizzle table, including request and
+response schemas. If the project has the auth scaffold in
+`src/endpoints/auth`, create, update, and delete require authentication;
+list and get-by-ID stay public. When the table has a column referencing
+`users`, create and update schemas omit that field and the controller fills
+it from the authenticated session instead of trusting the request body.
+Without the auth scaffold, generated CRUD stays unchanged. To keep every
+operation private to the signed-in user, pass `--owner-scoped`:
+
+```
+bun run add-route --from-table posts --owner-scoped
+```
+
+That mode requires the auth scaffold and a `users` foreign-key column. It
+protects list, get-by-ID, update, and delete routes and adds the session
+owner to every database filter. The interactive `server-config` flow asks
+whether to enable this when generating CRUD for an eligible table. If the
+table has multiple columns referencing `users`, select the owner column in
+the TUI or specify it with `--owner-column authorId`.
+
+The full-screen `server-config` view also has a Project tab for framework,
+language, database, and auth status. Press `a` there to add cookie or bearer
+auth; the non-TTY menu offers the same action. It does not manage Vercel
+accounts or deployments: use Vercel's CLI for project linking and deploys.
+
+## Publishing
+
+From the repository root, run:
+
+```
+bun run release
+```
+
+Choose a package, then a semantic-version increment (patch by default). The
+script updates the package manifest and workspace lockfile, runs its
+`prepublishOnly` checks, previews the package contents, verifies registry
+login, and asks for confirmation before publishing. Or pass both choices:
+
+```
+bun run release create-backon minor
+bun run release backon patch
+```
+
+The command uses Bun's package manager and publisher; it does not create git
+commits or tags.
 
 ## Deploying to Vercel
 

@@ -8,7 +8,7 @@
 // need a shebang either; `bun run` executes the given file directly, it
 // doesn't rely on the OS reading a shebang the way `./cli.ts` would.
 import { spawnSync } from "node:child_process";
-import { readFile } from "node:fs/promises";
+import { access, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import * as p from "@clack/prompts";
 import { runPrompts } from "./prompts";
@@ -23,6 +23,7 @@ import { detectDbStatus } from "./db-status";
 import { detectProject } from "./detect";
 import { addCrudMethods } from "./crud-scaffold";
 import { scaffoldCrudFromTable } from "./crud-from-table";
+import { scaffoldAuth, type AuthMode } from "./auth-scaffold";
 import { toKebabCase } from "./prompts";
 import {
   detectMethodValidation,
@@ -105,10 +106,28 @@ async function runAddRoute(args: string[]): Promise<void> {
   const fromTableIdx = args.findIndex((a) => a === "--from-table" || a.startsWith("--from-table="));
   if (fromTableIdx !== -1) {
     const flag = args[fromTableIdx]!;
-    let tableArg = flag.includes("=") ? flag.split("=", 2)[1] : args[fromTableIdx + 1];
+    const nextArg = args[fromTableIdx + 1];
+    const hasSeparateTable = !flag.includes("=") && Boolean(nextArg && !nextArg.startsWith("--"));
+    let tableArg = flag.includes("=") ? flag.split("=", 2)[1] : hasSeparateTable ? nextArg : undefined;
     const skipIndices = new Set<number>([fromTableIdx]);
-    if (!flag.includes("=") && tableArg) skipIndices.add(fromTableIdx + 1);
-    const positional = args.filter((a, i) => !skipIndices.has(i) && a !== "--crud");
+    if (hasSeparateTable) skipIndices.add(fromTableIdx + 1);
+    const ownerColumnIdx = args.findIndex((a) => a === "--owner-column" || a.startsWith("--owner-column="));
+    const ownerColumnFlag = ownerColumnIdx === -1 ? undefined : args[ownerColumnIdx]!;
+    const ownerColumnValue =
+      ownerColumnFlag?.includes("=")
+        ? ownerColumnFlag.split("=", 2)[1]
+        : ownerColumnIdx === -1
+          ? undefined
+          : args[ownerColumnIdx + 1];
+    if (ownerColumnIdx !== -1 && !ownerColumnValue) {
+      throw new Error("Missing owner column after --owner-column.");
+    }
+    if (ownerColumnIdx !== -1) {
+      skipIndices.add(ownerColumnIdx);
+      if (!ownerColumnFlag?.includes("=") && ownerColumnValue) skipIndices.add(ownerColumnIdx + 1);
+    }
+    const ownerScoped = args.includes("--owner-scoped") || Boolean(ownerColumnValue);
+    const positional = args.filter((a, i) => !skipIndices.has(i) && a !== "--crud" && a !== "--owner-scoped");
     const routeArg = positional[0];
     if (!tableArg) {
       await requireSchemaSupport();
@@ -124,7 +143,10 @@ async function runAddRoute(args: string[]): Promise<void> {
       }
       tableArg = picked;
     }
-    const res = await scaffoldCrudFromTable(tableArg, routeArg);
+    const res = await scaffoldCrudFromTable(tableArg, routeArg, process.cwd(), {
+      ownerScoped,
+      ...(ownerColumnValue ? { ownerColumn: ownerColumnValue } : {}),
+    });
     p.log.success(`Generated Drizzle CRUD route /${res.route} from table "${res.table}" in ${res.root}`);
     return;
   }
@@ -1227,8 +1249,65 @@ async function serverConfigCrudFromTable(
   });
   if (ui.isCancel(routeName)) return "Cancelled.";
 
-  const res = await scaffoldCrudFromTable(table.identifier, routeName);
+  const project = await detectProject();
+  let authEnabled = false;
+  try {
+    await access(join(project.root, "src/endpoints/auth"));
+    authEnabled = true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  }
+  const ownerColumns = table.columns.filter((column) => column.references === "users");
+  let ownerScoped = false;
+  let ownerColumn: string | undefined;
+  if (authEnabled && ownerColumns.length > 0) {
+    if (ownerColumns.length === 1) {
+      ownerColumn = ownerColumns[0]!.key;
+    } else {
+      const selectedColumn = await ui.select({
+        message: "Which users column owns this resource?",
+        options: ownerColumns.map((column) => ({ value: column.key, label: column.key })),
+      });
+      if (ui.isCancel(selectedColumn)) return "Cancelled.";
+      ownerColumn = selectedColumn;
+    }
+    const answer = await ui.confirm({
+      message: `Restrict list, read, update, and delete to the signed-in user via "${ownerColumn}"?`,
+      initialValue: true,
+    });
+    if (ui.isCancel(answer)) return "Cancelled.";
+    ownerScoped = answer;
+  }
+
+  const res = await scaffoldCrudFromTable(table.identifier, routeName, project.root, { ownerScoped, ownerColumn });
   return `Generated Drizzle CRUD /${res.route} from table "${res.table}"`;
+}
+
+async function hasAuthScaffoldForTui(root: string): Promise<boolean> {
+  try {
+    await access(join(root, "src/endpoints/auth"));
+    return true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw err;
+  }
+}
+
+async function serverConfigAddAuth(ui: TuiPromptUI): Promise<string> {
+  const project = await detectProject();
+  if (await hasAuthScaffoldForTui(project.root)) return "Auth is already scaffolded.";
+
+  const mode = await ui.select<AuthMode>({
+    message: "Authentication mode",
+    options: [
+      { value: "cookie", label: "Cookie", hint: "httpOnly signed cookie; recommended for browser apps" },
+      { value: "bearer", label: "Bearer token", hint: "return a JWT for API clients" },
+    ],
+    initialValue: "cookie",
+  });
+  if (ui.isCancel(mode)) return "Cancelled.";
+  const result = await scaffoldAuth({ mode }, project.root);
+  return `Added ${result.mode} auth scaffold${result.tableCreated ? " and users table" : ""}.`;
 }
 
 async function runServerConfig(): Promise<void> {
@@ -1249,6 +1328,7 @@ async function runServerConfig(): Promise<void> {
           language: project.ext === "ts" ? "TypeScript" : "JavaScript",
           dbStatus,
           schemaCapable,
+          authEnabled: await hasAuthScaffoldForTui(project.root),
           endpoints,
           tables,
           issues: doctor.issues,
@@ -1281,6 +1361,7 @@ async function runServerConfig(): Promise<void> {
         return serverConfigRemoveTable(tables, tbl, ui);
       },
       addCrudFromTable: (tbl, tables, ui) => serverConfigCrudFromTable(tables, tbl, ui),
+      addAuth: (ui) => serverConfigAddAuth(ui),
       generateClient: async () => {
         const { root, ext } = await detectProject();
         const res = spawnSync("bun", ["run", `scripts/generate-client.${ext}`], { cwd: root, encoding: "utf-8" });
@@ -1324,6 +1405,7 @@ async function runServerConfig(): Promise<void> {
         { value: "add-junction", label: "Add a junction table (M:N)" },
         { value: "add-column", label: "Add a column to a table" },
         { value: "remove-table", label: "Remove a database table" },
+        { value: "add-auth", label: "Add cookie or bearer authentication" },
         { value: "exit", label: "Exit" },
       ],
     });
@@ -1361,6 +1443,9 @@ async function runServerConfig(): Promise<void> {
           break;
         case "remove-table":
           if (await ensureSchemaSupport()) result = await serverConfigRemoveTable(await readSchemaTables(), undefined, clackUI);
+          break;
+        case "add-auth":
+          result = await serverConfigAddAuth(clackUI);
           break;
       }
       if (result) p.log.info(result);

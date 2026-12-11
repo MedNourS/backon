@@ -1,4 +1,4 @@
-import { readFile, writeFile } from "node:fs/promises";
+import { access, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { addRoute } from "./add-route";
 import { detectDbStatus } from "./db-status";
@@ -14,6 +14,11 @@ export interface CrudFromTableResult {
   table: string;
   root: string;
   filesWritten: string[];
+}
+
+export interface CrudFromTableOptions {
+  ownerScoped?: boolean;
+  ownerColumn?: string;
 }
 
 export interface TableCrudSchemas {
@@ -67,7 +72,7 @@ function columnToFieldSpec(col: ParsedColumn, ctx: "body" | "response", forceOpt
 }
 
 /** Derives Zod ObjectSpecs (`params`, `listQuery`, `createBody`, `updateBody`, `response`) from a parsed Drizzle table. */
-export function buildCrudSchemasForTable(table: ParsedTable): TableCrudSchemas {
+export function buildCrudSchemasForTable(table: ParsedTable, excludedBodyFields: string[] = []): TableCrudSchemas {
   const idCol = table.columns.find((c) => c.key === "id");
   if (!idCol) {
     throw new Error(`Table "${table.identifier}" has no "id" column — CRUD generation requires a single-column id.`);
@@ -99,6 +104,7 @@ export function buildCrudSchemasForTable(table: ParsedTable): TableCrudSchemas {
     const isAutoId = col.key === "id" && (col.type === "serial" || col.hasDefault || col.isPrimaryKey);
     const isAutoTimestamp = (col.key === "createdAt" || col.key === "updatedAt") && col.hasDefault;
     if (isAutoId || isAutoTimestamp) continue;
+    if (excludedBodyFields.includes(col.key)) continue;
 
     const createF = columnToFieldSpec(col, "body", false);
     if (createF) createFields.push(createF);
@@ -119,31 +125,72 @@ export function buildCrudSchemasForTable(table: ParsedTable): TableCrudSchemas {
   };
 }
 
-function renderController(route: string, schemas: TableCrudSchemas, project: DetectedProject): string {
+function renderController(
+  route: string,
+  schemas: TableCrudSchemas,
+  project: DetectedProject,
+  ownerColumns: ParsedColumn[],
+  ownerScoped: boolean
+): string {
   const backonImport = project.framework === "express" ? "@mednours/backon/express" : "@mednours/backon";
-  return [
+  const hasOwnerColumns = ownerColumns.length > 0;
+  const imports = [
     'import { z } from "zod";',
-    `import { defineRoute } from "${backonImport}";`,
+    `import { ${["defineRoute", ...(hasOwnerColumns ? ["AppError"] : [])].join(", ")}${hasOwnerColumns && project.language === "typescript" ? ", type BackonContext" : ""} } from "${backonImport}";`,
     `import * as service from "./${route}.services";`,
+  ];
+  const authSubject =
+    project.framework === "express" ? "c.raw.res.locals.auth?.sub" : '(c.get("auth") as { sub?: unknown } | undefined)?.sub';
+  const ownerResolver = hasOwnerColumns
+    ? [
+        "",
+        `function getSessionOwner(c${project.language === "typescript" ? ": BackonContext" : ""}) {`,
+        `  const sub = ${authSubject};`,
+        `  if (typeof sub !== "string" || sub.length === 0) throw new AppError(401, "unauthorized", "Invalid session");`,
+        ...ownerColumns.flatMap((column, index) => {
+          const value = `ownerId${index}`;
+          if (column.type === "integer" || column.type === "serial") {
+            return [
+              `  const ${value} = Number(sub);`,
+              `  if (!Number.isSafeInteger(${value})) throw new AppError(401, "unauthorized", "Invalid session");`,
+            ];
+          }
+          if (column.type === "uuid") {
+            return [
+              '  if (!z.uuid().safeParse(sub).success) throw new AppError(401, "unauthorized", "Invalid session");',
+              `  const ${value} = sub;`,
+            ];
+          }
+          return [`  const ${value} = sub;`];
+        }),
+        "  return {",
+        ...ownerColumns.map((column, index) => `    ${column.key}: ownerId${index},`),
+        "  };",
+        "}",
+      ]
+    : [];
+  return [
+    ...imports,
+    ...ownerResolver,
     "",
     renderSchemaDeclaration("listQuerySchema", schemas.listQuery, "query"),
     renderSchemaDeclaration("listResponseSchema", schemas.listResponse, "response"),
     `export const list = defineRoute({ query: listQuerySchema, response: listResponseSchema }, async (c, { query }) => {`,
-    "  const result = await service.list(query);",
+    `  const result = await service.list(query${ownerScoped ? ", getSessionOwner(c)" : ""});`,
     "  return c.json(result);",
     "});",
     "",
     renderSchemaDeclaration("createBodySchema", schemas.createBody, "body"),
     renderSchemaDeclaration("createResponseSchema", schemas.itemResponse, "response"),
     `export const create = defineRoute({ body: createBodySchema, response: createResponseSchema, responseStatus: 201 }, async (c, { body }) => {`,
-    "  const result = await service.create(body);",
+    `  const result = await service.create(body${hasOwnerColumns ? ", getSessionOwner(c)" : ""});`,
     "  return c.json(result, 201);",
     "});",
     "",
     renderSchemaDeclaration("getByIdParamsSchema", schemas.params, "params"),
     renderSchemaDeclaration("getByIdResponseSchema", schemas.itemResponse, "response"),
     `export const getById = defineRoute({ params: getByIdParamsSchema, response: getByIdResponseSchema }, async (c, { params }) => {`,
-    "  const result = await service.getById(params);",
+    `  const result = await service.getById(params${ownerScoped ? ", getSessionOwner(c)" : ""});`,
     "  return c.json(result);",
     "});",
     "",
@@ -151,33 +198,36 @@ function renderController(route: string, schemas: TableCrudSchemas, project: Det
     renderSchemaDeclaration("updateBodySchema", schemas.updateBody, "body"),
     renderSchemaDeclaration("updateResponseSchema", schemas.itemResponse, "response"),
     `export const update = defineRoute({ params: updateParamsSchema, body: updateBodySchema, response: updateResponseSchema }, async (c, { params, body }) => {`,
-    "  const result = await service.update(params, body);",
+    `  const result = await service.update(params, body${hasOwnerColumns ? ", getSessionOwner(c)" : ""});`,
     "  return c.json(result);",
     "});",
     "",
     renderSchemaDeclaration("removeParamsSchema", schemas.params, "params"),
     "export const removeResponseSchema = z.object({ deleted: z.boolean(), id: " + (schemas.idType === "uuid" ? "z.uuid()" : "z.int()") + " });",
     `export const remove = defineRoute({ params: removeParamsSchema, response: removeResponseSchema }, async (c, { params }) => {`,
-    "  const result = await service.remove(params);",
+    `  const result = await service.remove(params${ownerScoped ? ", getSessionOwner(c)" : ""});`,
     "  return c.json(result);",
     "});",
     "",
   ].join("\n");
 }
 
-function renderRoutes(route: string, project: DetectedProject): string {
+function renderRoutes(route: string, project: DetectedProject, authEnabled: boolean, ownerScoped: boolean): string {
   const varName = `${camelCase(route)}Routes`;
+  const protectImport = authEnabled ? `import { protect } from "../../middleware/auth.middleware";\n` : "";
+  const guard = (write: boolean) => (authEnabled && (ownerScoped || write) ? "protect, " : "");
   const mounts = [
-    `${varName}.get("/", controller.list);`,
-    `${varName}.post("/", controller.create);`,
-    `${varName}.get("/:id", controller.getById);`,
-    `${varName}.put("/:id", controller.update);`,
-    `${varName}.delete("/:id", controller.remove);`,
+    `${varName}.get("/", ${guard(false)}controller.list);`,
+    `${varName}.post("/", ${guard(true)}controller.create);`,
+    `${varName}.get("/:id", ${guard(false)}controller.getById);`,
+    `${varName}.put("/:id", ${guard(true)}controller.update);`,
+    `${varName}.delete("/:id", ${guard(true)}controller.remove);`,
   ].join("\n");
 
   if (project.framework === "express") {
     return [
       `import { Router } from "@mednours/backon/express";`,
+      ...(authEnabled ? ['import { protect } from "../../middleware/auth.middleware";'] : []),
       `import * as controller from "./${route}.controller";`,
       "",
       `export const ${varName} = Router();`,
@@ -189,20 +239,27 @@ function renderRoutes(route: string, project: DetectedProject): string {
 
   const honoInit =
     project.language === "javascript"
-      ? `import { Hono } from "@mednours/backon";\nimport * as controller from "./${route}.controller";\n\nexport const ${varName} = new Hono();`
-      : `import { Hono, type Env } from "@mednours/backon";\nimport * as controller from "./${route}.controller";\n\nexport const ${varName} = new Hono<Env>();`;
+      ? `import { Hono } from "@mednours/backon";\n${protectImport}import * as controller from "./${route}.controller";\n\nexport const ${varName} = new Hono();`
+      : `import { Hono, type Env } from "@mednours/backon";\n${protectImport}import * as controller from "./${route}.controller";\n\nexport const ${varName} = new Hono<Env>();`;
 
   return `${honoInit}\n\n${mounts}\n`;
 }
 
-function renderServices(route: string, table: ParsedTable, project: DetectedProject): string {
+function renderServices(
+  route: string,
+  table: ParsedTable,
+  project: DetectedProject,
+  ownerColumns: ParsedColumn[],
+  scopeColumns: ParsedColumn[],
+  ownerScoped: boolean
+): string {
   const tableName = table.identifier;
   const hasUpdatedAt = table.columns.some((c) => c.key === "updatedAt");
   const backonImport = project.framework === "express" ? "@mednours/backon/express" : "@mednours/backon";
   const isTs = project.language === "typescript";
 
   const imports = [
-    'import { eq } from "drizzle-orm";',
+    `import { ${ownerScoped ? "and, " : ""}eq } from "drizzle-orm";`,
     `import { AppError } from "${backonImport}";`,
     'import { db } from "#config/db";',
     `import { ${tableName} } from "#config/schema";`,
@@ -215,37 +272,51 @@ function renderServices(route: string, table: ParsedTable, project: DetectedProj
   }
 
   const p = (name: string, schema: string) => (isTs ? `${name}: z.infer<typeof ${schema}>` : name);
-  const updateValues = hasUpdatedAt ? "{ ...body, updatedAt: new Date() }" : "body";
+  const ownerParam = ownerColumns.length
+    ? `, owner: Pick<typeof ${tableName}.$inferInsert, ${ownerColumns.map((column) => JSON.stringify(column.key)).join(" | ")}>`
+    : "";
+  const scopedOwnerParam = ownerScoped ? ownerParam : "";
+  const whereById = ownerScoped
+    ? `and(eq(${tableName}.id, params.id), ${scopeColumns.map((column) => `eq(${tableName}.${column.key}, owner.${column.key})`).join(", ")})`
+    : `eq(${tableName}.id, params.id)`;
+  const listWhere = ownerScoped
+    ? `.where(and(${scopeColumns.map((column) => `eq(${tableName}.${column.key}, owner.${column.key})`).join(", ")}))`
+    : "";
+  const createValues = ownerColumns.length ? "{ ...body, ...owner }" : "body";
+  const updateValues =
+    ownerColumns.length || hasUpdatedAt
+      ? `{ ...body${ownerColumns.length ? ", ...owner" : ""}${hasUpdatedAt ? ", updatedAt: new Date()" : ""} }`
+      : "body";
 
   return [
     ...imports,
     "",
-    `export async function list(${p("query", "listQuerySchema")}) {`,
+    `export async function list(${p("query", "listQuerySchema")}${scopedOwnerParam}) {`,
     // Without an ORDER BY, Postgres may return rows in a different order on each call, so
     // limit/offset pages could repeat a row or skip one.
-    `  return db.select().from(${tableName}).orderBy(${tableName}.id).limit(query.limit).offset(query.offset);`,
+    `  return db.select().from(${tableName})${listWhere}.orderBy(${tableName}.id).limit(query.limit).offset(query.offset);`,
     "}",
     "",
-    `export async function create(${p("body", "createBodySchema")}) {`,
-    `  const [created] = await db.insert(${tableName}).values(body).returning();`,
+    `export async function create(${p("body", "createBodySchema")}${ownerParam}) {`,
+    `  const [created] = await db.insert(${tableName}).values(${createValues}).returning();`,
     "  return created;",
     "}",
     "",
-    `export async function getById(${p("params", "getByIdParamsSchema")}) {`,
-    `  const [row] = await db.select().from(${tableName}).where(eq(${tableName}.id, params.id));`,
+    `export async function getById(${p("params", "getByIdParamsSchema")}${scopedOwnerParam}) {`,
+    `  const [row] = await db.select().from(${tableName}).where(${whereById});`,
     `  if (!row) throw new AppError(404, "not_found", "${tableName} not found");`,
     "  return row;",
     "}",
     "",
-    `export async function update(${p("params", "updateParamsSchema")}, ${p("body", "updateBodySchema")}) {`,
-    ...(hasUpdatedAt ? [] : ['  if (Object.keys(body).length === 0) throw new AppError(400, "invalid_body", "At least one field is required");']),
-    `  const [updated] = await db.update(${tableName}).set(${updateValues}).where(eq(${tableName}.id, params.id)).returning();`,
+    `export async function update(${p("params", "updateParamsSchema")}, ${p("body", "updateBodySchema")}${ownerParam}) {`,
+    ...(!hasUpdatedAt && ownerColumns.length === 0 ? ['  if (Object.keys(body).length === 0) throw new AppError(400, "invalid_body", "At least one field is required");'] : []),
+    `  const [updated] = await db.update(${tableName}).set(${updateValues}).where(${whereById}).returning();`,
     `  if (!updated) throw new AppError(404, "not_found", "${tableName} not found");`,
     "  return updated;",
     "}",
     "",
-    `export async function remove(${p("params", "removeParamsSchema")}) {`,
-    `  const [deleted] = await db.delete(${tableName}).where(eq(${tableName}.id, params.id)).returning();`,
+    `export async function remove(${p("params", "removeParamsSchema")}${scopedOwnerParam}) {`,
+    `  const [deleted] = await db.delete(${tableName}).where(${whereById}).returning();`,
     `  if (!deleted) throw new AppError(404, "not_found", "${tableName} not found");`,
     "  return { deleted: true, id: deleted.id };",
     "}",
@@ -260,7 +331,8 @@ function renderServices(route: string, table: ParsedTable, project: DetectedProj
 export async function scaffoldCrudFromTable(
   rawTableName: string,
   rawRouteName?: string,
-  cwd: string = process.cwd()
+  cwd: string = process.cwd(),
+  options: CrudFromTableOptions = {}
 ): Promise<CrudFromTableResult> {
   const status = await detectDbStatus(cwd);
   if (status.driver !== "neon" && status.driver !== "postgres") {
@@ -270,6 +342,7 @@ export async function scaffoldCrudFromTable(
   }
 
   const project = await detectProject(cwd);
+  const authEnabled = await hasAuthScaffold(project);
   const schemaPath = join(project.root, "src/config", `schema.${project.ext}`);
   const schemaContents = await readFile(schemaPath, "utf-8");
   const tables = parseSchemaTables(schemaContents);
@@ -282,7 +355,26 @@ export async function scaffoldCrudFromTable(
     throw new Error(`No table "${rawTableName}" found in ${schemaPath}.`);
   }
 
-  const schemas = buildCrudSchemasForTable(table);
+  const ownerColumns = authEnabled ? table.columns.filter((column) => column.references === "users") : [];
+  if (options.ownerScoped && !authEnabled) {
+    throw new Error("Owner-scoped CRUD requires the auth scaffold. Add it from `bun run server-config` → Project.");
+  }
+  if (options.ownerScoped && ownerColumns.length === 0) {
+    throw new Error(`Table "${table.identifier}" has no column referencing users to scope by.`);
+  }
+  const scopedColumn = options.ownerColumn
+    ? ownerColumns.find((column) => column.key === options.ownerColumn)
+    : ownerColumns.length === 1
+      ? ownerColumns[0]
+      : undefined;
+  if (options.ownerColumn && !scopedColumn) {
+    throw new Error(`Column "${options.ownerColumn}" does not reference users in table "${table.identifier}".`);
+  }
+  if (options.ownerScoped && !scopedColumn) {
+    throw new Error(`Table "${table.identifier}" has multiple users columns. Choose one with --owner-column.`);
+  }
+  const scopeColumns = scopedColumn ? [scopedColumn] : ownerColumns;
+  const schemas = buildCrudSchemasForTable(table, ownerColumns.map((column) => column.key));
   const route = toKebabCase(rawRouteName || table.identifier);
   if (!route) throw new Error("Route name can't be empty.");
 
@@ -294,9 +386,9 @@ export async function scaffoldCrudFromTable(
   const servicesPath = join(routeDir, `${route}.services.${project.ext}`);
 
   await Promise.all([
-    writeFile(controllerPath, renderController(route, schemas, project)),
-    writeFile(routesPath, renderRoutes(route, project)),
-    writeFile(servicesPath, renderServices(route, table, project)),
+    writeFile(controllerPath, renderController(route, schemas, project, ownerColumns, options.ownerScoped === true)),
+    writeFile(routesPath, renderRoutes(route, project, authEnabled, options.ownerScoped === true)),
+    writeFile(servicesPath, renderServices(route, table, project, ownerColumns, scopeColumns, options.ownerScoped === true)),
   ]);
 
   return {
@@ -305,4 +397,14 @@ export async function scaffoldCrudFromTable(
     root: project.root,
     filesWritten: [controllerPath, routesPath, servicesPath],
   };
+}
+
+async function hasAuthScaffold(project: DetectedProject): Promise<boolean> {
+  try {
+    await access(join(project.root, "src/endpoints/auth"));
+    return true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw err;
+  }
 }

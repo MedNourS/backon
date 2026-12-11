@@ -4,7 +4,7 @@ import type { ParsedTable } from "./schema-edit";
 import type { DoctorIssue } from "./doctor";
 import type { DbStatus } from "./db-status";
 
-export type TuiTab = "endpoints" | "tables" | "doctor";
+export type TuiTab = "endpoints" | "tables" | "doctor" | "project";
 
 export interface TuiSnapshot {
   root: string;
@@ -12,6 +12,7 @@ export interface TuiSnapshot {
   language: string;
   dbStatus: DbStatus;
   schemaCapable: boolean;
+  authEnabled: boolean;
   endpoints: EndpointSummary[];
   tables: ParsedTable[];
   issues: DoctorIssue[];
@@ -90,6 +91,7 @@ export interface TuiActions {
   addCrudFromTable: (table: ParsedTable | undefined, tables: ParsedTable[], ui: TuiPromptUI) => Promise<string | void>;
   generateClient: () => Promise<string>;
   generateDocs: () => Promise<string>;
+  addAuth: (ui: TuiPromptUI) => Promise<string | void>;
 }
 
 const ANSI_RESET = "\x1b[0m";
@@ -146,7 +148,8 @@ function verbBadge(verb: string): string {
 export function itemCountForTab(snapshot: TuiSnapshot, tab: TuiTab): number {
   if (tab === "endpoints") return snapshot.endpoints.length;
   if (tab === "tables") return snapshot.tables.length;
-  return Math.max(1, snapshot.issues.length);
+  if (tab === "doctor") return Math.max(1, snapshot.issues.length);
+  return 1;
 }
 
 export function clampSelection(snapshot: TuiSnapshot, state: TuiState): TuiState {
@@ -156,7 +159,7 @@ export function clampSelection(snapshot: TuiSnapshot, state: TuiState): TuiState
   return selectedIndex === state.selectedIndex ? state : { ...state, selectedIndex };
 }
 
-const TABS: TuiTab[] = ["endpoints", "tables", "doctor"];
+const TABS: TuiTab[] = ["endpoints", "tables", "doctor", "project"];
 
 export function nextTab(current: TuiTab, delta: 1 | -1): TuiTab {
   const idx = TABS.indexOf(current);
@@ -286,6 +289,7 @@ export function renderTuiFrame(
     tabPill("endpoints", `1 Endpoints (${snapshot.endpoints.length})`),
     tabPill("tables", `2 Tables (${snapshot.tables.length})`),
     tabPill("doctor", `3 Doctor (${snapshot.issues.length})`),
+    tabPill("project", "4 Project"),
   ].join("  ");
   const rule = `${ANSI_DIM}${"─".repeat(cols)}${ANSI_RESET}`;
 
@@ -349,7 +353,7 @@ export function renderTuiFrame(
         }
       }
     }
-  } else {
+  } else if (state.tab === "doctor") {
     if (snapshot.issues.length === 0) {
       leftLines.push(`${ANSI_GREEN}✓ Healthy${ANSI_RESET}`);
       rightLines.push(
@@ -372,6 +376,22 @@ export function renderTuiFrame(
         rightLines.push(`${ANSI_YELLOW}${ANSI_BOLD}Doctor Issue${ANSI_RESET}`, "", active.detail);
       }
     }
+  } else {
+    leftLines.push(`${ANSI_CYAN}Project settings${ANSI_RESET}`);
+    rightLines.push(
+      `${ANSI_BOLD}Project${ANSI_RESET}`,
+      "",
+      `Framework: ${snapshot.framework}`,
+      `Language: ${snapshot.language}`,
+      `Database: ${snapshot.dbStatus.summary}`,
+      `Auth: ${snapshot.authEnabled ? "configured" : "not configured"}`,
+      "",
+      snapshot.authEnabled
+        ? "Auth is already scaffolded. Use the endpoints and tables tabs to wire routes and data."
+        : "Press [a] to add cookie or bearer authentication.",
+      "",
+      "Link Vercel and deploy with the Vercel CLI."
+    );
   }
 
   const bodyRows = Math.max(6, rows - 6);
@@ -387,11 +407,13 @@ export function renderTuiFrame(
       ? "[a] Add  [t] From table  [c] CRUD  [n] Method  [m] Modify  [x] Rm method  [d] Rm"
       : state.tab === "tables"
         ? "[a] Add table  [m] Junction (M:N)  [c] Add column  [g] CRUD route  [d] Rm table"
-        : "[g] Generate client  [o] Generate docs  [r] Re-run doctor";
+        : state.tab === "doctor"
+          ? "[g] Generate client  [o] Generate docs  [r] Re-run doctor"
+          : "[a] Add auth scaffold";
 
   const statusLine = state.statusMessage
     ? `${ANSI_CYAN}${state.statusMessage}${ANSI_RESET}`
-    : `${ANSI_DIM}↑/↓ Move  Tab/1-3 Switch  r Refresh  q Quit${ANSI_RESET}`;
+    : `${ANSI_DIM}↑/↓ Move  Tab/1-4 Switch  r Refresh  q Quit${ANSI_RESET}`;
 
   const frameLines = [
     padOrTruncate(header, cols),
@@ -642,6 +664,7 @@ export async function runServerConfigTui(
         if (str === "1") state = clampSelection(snapshot, { tab: "endpoints", selectedIndex: 0 });
         else if (str === "2") state = clampSelection(snapshot, { tab: "tables", selectedIndex: 0 });
         else if (str === "3") state = clampSelection(snapshot, { tab: "doctor", selectedIndex: 0 });
+        else if (str === "4") state = clampSelection(snapshot, { tab: "project", selectedIndex: 0 });
         else if (key.name === "tab" || key.name === "right") {
           state = clampSelection(snapshot, { tab: nextTab(state.tab, 1), selectedIndex: 0 });
         } else if (key.name === "left") {
@@ -674,6 +697,9 @@ export async function runServerConfigTui(
         } else if (state.tab === "doctor") {
           if (str === "g") await runAction(() => actions.generateClient());
           else if (str === "o") await runAction(() => actions.generateDocs());
+          return;
+        } else if (state.tab === "project") {
+          if (str === "a" && !snapshot.authEnabled) await runAction((ui) => actions.addAuth(ui));
           return;
         }
 
