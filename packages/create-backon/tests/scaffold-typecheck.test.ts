@@ -2,7 +2,7 @@ import { afterEach, beforeAll, describe, expect, it } from "bun:test";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { scaffoldAuth, type AuthMode } from "../src/auth-scaffold";
+import { previewAuthScaffold, scaffoldAuth, type AuthMode } from "../src/auth-scaffold";
 import { scaffoldCrudFromTable } from "../src/crud-from-table";
 import { generateProject } from "../src/generate";
 import { addTable } from "../src/schema-edit";
@@ -75,6 +75,28 @@ async function typecheck(root: string): Promise<{ exitCode: number; output: stri
 }
 
 describe("a project scaffolded with auth, a table and CRUD", () => {
+  it("previews the auth changes and next steps without writing project files", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "create-backon-auth-preview-"));
+    cleanupDirs.push(cwd);
+    const { root } = await generateProject(
+      { projectName: ".", framework: "hono", language: "typescript", db: "neon", routes: [], copyEnv: false },
+      cwd
+    );
+    const schemaPath = join(root, "src/config/schema.ts");
+    const indexPath = join(root, "src/endpoints/index.ts");
+    const schemaBefore = await readFile(schemaPath, "utf-8");
+    const indexBefore = await readFile(indexPath, "utf-8");
+
+    const preview = await previewAuthScaffold("cookie", root);
+
+    expect(preview).toContain("Preview: cookie authentication");
+    expect(preview).toContain("src/endpoints/auth/auth.routes.ts");
+    expect(preview).toContain("JWT_SECRET and COOKIE_SECRET");
+    expect(preview).toContain("bun run db:generate && bun run db:migrate");
+    expect(await readFile(schemaPath, "utf-8")).toBe(schemaBefore);
+    expect(await readFile(indexPath, "utf-8")).toBe(indexBefore);
+  });
+
   it("writes shared auth middleware and imports it from auth.routes", async () => {
     const root = await scaffoldFullProject("hono", "cookie");
     const middleware = await readFile(join(root, "src/middleware/auth.middleware.ts"), "utf-8");

@@ -3,11 +3,16 @@ import { extname, join, relative, resolve } from "node:path";
 import { Node, Project, SyntaxKind, type SourceFile } from "ts-morph";
 import { detectProject } from "./detect";
 import { parseMountedRoutes, readEndpointsIndex } from "./endpoints-index";
+import { parseSchemaTables } from "./schema-edit";
 
 export type DoctorIssueKind =
   | "dangling-mount"
   | "orphaned-folder"
   | "missing-file"
+  | "auth-file"
+  | "auth-route"
+  | "auth-schema"
+  | "auth-env"
   | "vercel-default-export"
   | "vercel-serve"
   | "vercel-config"
@@ -23,6 +28,14 @@ export interface DoctorIssue {
 export interface DoctorResult {
   root: string;
   issues: DoctorIssue[];
+  authStatus: AuthScaffoldStatus;
+}
+
+export interface AuthScaffoldStatus {
+  detected: boolean;
+  complete: boolean;
+  mode: "cookie" | "bearer" | "unknown" | null;
+  requiredEnv: string[];
 }
 
 const ROUTE_FILE_SUFFIXES = ["controller", "routes", "services"] as const;
@@ -40,6 +53,148 @@ async function exists(path: string): Promise<boolean> {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return false;
     throw err;
   }
+}
+
+function envValue(contents: string, key: string): string | undefined {
+  const match = contents.match(new RegExp(`^\\s*${key}\\s*=\\s*(.*)$`, "m"));
+  return match?.[1]?.trim().replace(/^(['"])(.*)\1$/, "$2");
+}
+
+async function addAuthIssues(
+  root: string,
+  ext: string,
+  mounted: Set<string>,
+  issues: DoctorIssue[]
+): Promise<AuthScaffoldStatus> {
+  const authRouteDir = join(root, "src/endpoints/auth");
+  const middlewarePath = join(root, "src/middleware", `auth.middleware.${ext}`);
+  const passwordPath = join(root, "src/lib", `password.${ext}`);
+  const detected =
+    (await exists(authRouteDir)) ||
+    (await exists(middlewarePath)) ||
+    (await exists(passwordPath));
+  if (!detected) return { detected: false, complete: false, mode: null, requiredEnv: [] };
+
+  const routeFiles = ["controller", "routes", "services"].map((suffix) =>
+    join(authRouteDir, `auth.${suffix}.${ext}`)
+  );
+  const expectedFiles = [...routeFiles, middlewarePath, passwordPath];
+  for (const path of expectedFiles) {
+    if (!(await exists(path))) {
+      issues.push({
+        kind: "auth-file",
+        route: "auth",
+        detail: `${relative(root, path)} is missing; rerun the auth scaffold or restore the file.`,
+      });
+    }
+  }
+
+  if (!mounted.has("auth")) {
+    issues.push({
+      kind: "auth-route",
+      route: "auth",
+      detail: `src/endpoints/index.${ext} does not mount "/auth"; add the auth route to the endpoints index.`,
+    });
+  }
+
+  const middlewareContents = await readFile(middlewarePath, "utf-8").catch((err) => {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return "";
+    throw err;
+  });
+  const controllerContents = await readFile(routeFiles[0]!, "utf-8").catch((err) => {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return "";
+    throw err;
+  });
+  const mode = middlewareContents.includes("cookieName") || /setSignedCookie|signCookieValue/.test(controllerContents)
+    ? "cookie"
+    : middlewareContents.includes("requireAuth")
+      ? "bearer"
+      : "unknown";
+  if (mode === "unknown") {
+    issues.push({
+      kind: "auth-file",
+      route: "auth",
+      detail: `Could not identify cookie or bearer settings in ${relative(root, middlewarePath)}; restore the generated requireAuth configuration.`,
+    });
+  }
+  const requiredEnv = mode === "bearer" ? ["JWT_SECRET"] : ["JWT_SECRET", "COOKIE_SECRET"];
+
+  const schemaPath = join(root, "src/config", `schema.${ext}`);
+  try {
+    const schema = await readFile(schemaPath, "utf-8");
+    const users = parseSchemaTables(schema).find((table) => table.identifier === "users");
+    if (!users) {
+      issues.push({
+        kind: "auth-schema",
+        route: "auth",
+        detail: `src/config/schema.${ext} has no "users" table; add the auth users table before running migrations.`,
+      });
+    } else {
+      for (const column of ["id", "email", "passwordHash", "name"]) {
+        if (!users.columns.some((item) => item.key === column)) {
+          issues.push({
+            kind: "auth-schema",
+            route: "auth",
+            detail: `The users table has no "${column}" column; add it to src/config/schema.${ext} and run the database migration.`,
+          });
+        }
+      }
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+      issues.push({
+        kind: "auth-schema",
+        route: "auth",
+        detail: `Could not read src/config/schema.${ext}; restore a valid users table schema.`,
+      });
+    } else {
+      issues.push({
+        kind: "auth-schema",
+        route: "auth",
+        detail: `src/config/schema.${ext} is missing; restore the users table schema before running migrations.`,
+      });
+    }
+  }
+
+  const envExamplePath = join(root, ".env.example");
+  const envExample = await readFile(envExamplePath, "utf-8").catch((err) => {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return "";
+    throw err;
+  });
+  for (const name of requiredEnv) {
+    if (!new RegExp(`^\\s*${name}\\s*=`, "m").test(envExample)) {
+      issues.push({
+        kind: "auth-env",
+        route: "auth",
+        detail: `.env.example does not define ${name}; add ${name}=... so deployments know which secret to configure.`,
+      });
+    }
+  }
+
+  const envPath = join(root, ".env");
+  const envContents = await readFile(envPath, "utf-8").catch((err) => {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw err;
+  });
+  if (envContents !== undefined) {
+    for (const name of requiredEnv) {
+      const value = envValue(envContents, name);
+      if (!value || value.startsWith("replace-with-")) {
+        issues.push({
+          kind: "auth-env",
+          route: "auth",
+          detail: `${name} is unset or still a scaffold placeholder in .env; replace it with a secret before running locally.`,
+        });
+      }
+    }
+  }
+
+  return {
+    detected: true,
+    complete: !issues.some((issue) => issue.kind.startsWith("auth-")),
+    mode,
+    requiredEnv,
+  };
 }
 
 async function readSources(projectRoot: string): Promise<DoctorSource[]> {
@@ -286,6 +441,7 @@ export async function runDoctor(cwd: string = process.cwd()): Promise<DoctorResu
     }
 
     for (const suffix of ROUTE_FILE_SUFFIXES) {
+      if (route === "auth") continue;
       const filePath = join(endpointsDir, route, `${route}.${suffix}.${ext}`);
       try {
         await access(filePath);
@@ -295,7 +451,8 @@ export async function runDoctor(cwd: string = process.cwd()): Promise<DoctorResu
     }
   }
 
+  const authStatus = await addAuthIssues(root, ext, mounted, issues);
   await addVercelIssues(root, ext, issues);
 
-  return { root, issues };
+  return { root, issues, authStatus };
 }

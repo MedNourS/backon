@@ -247,6 +247,32 @@ the same underlying logic, not a replacement for them. On a `neon`/`postgres`
 project, the same menu also has "Add a database table"/"Remove a database
 table" — see the next section.
 
+### Adding authentication
+
+Select **Project → Add auth** in `server-config`, then choose cookie or bearer
+mode. Before writing files, the CLI previews the affected schema, route,
+middleware, environment, and helper files. Cookie mode is the default for
+browser clients and matches `create-fronton --auth`; bearer mode returns a JWT
+for API clients.
+
+Auth scaffolding requires Neon or Postgres. It creates `/auth/register`,
+`/auth/login`, `/auth/logout`, and `/auth/me`, exports `protect` from
+`src/middleware/auth.middleware.ts`, and creates or extends the `users` table.
+It also adds the scrypt password helper and documents the required secrets in
+`.env.example`. Replace any placeholders in `.env`, or set the secrets in the
+deployment environment. After reviewing the preview and confirming, generate
+and apply the schema migration:
+
+```
+bun run db:generate
+bun run db:migrate
+```
+
+`bun run doctor` checks the auth route mount, generated files, users schema,
+documented secrets, and any placeholder values in `.env`. The Project tab
+summarizes those checks and shows the database commands and Fronton pairing.
+It cannot verify secrets configured only in a deployment provider.
+
 ## Managing the database schema
 
 Only for the `neon`/`postgres` db choices — both speak the same Postgres
