@@ -20,4 +20,23 @@ describe("rateLimit (Express)", () => {
     expect(third.body.error.code).toBe("rate_limited");
     expect(third.headers["retry-after"]).toBeTruthy();
   });
+
+  it("awaits asynchronous key generators", async () => {
+    const app = createApp();
+    app.use(
+      "/limited",
+      rateLimit({
+        windowMs: 60_000,
+        max: 1,
+        keyGenerator: async (req) => String(req.query.key ?? "default"),
+      })
+    );
+    app.get("/limited", (_req, res) => res.json({ ok: true }));
+    attachErrorHandler(app);
+
+    expect((await request(app).get("/limited?key=one")).status).toBe(200);
+    const limited = await request(app).get("/limited?key=one");
+    expect(limited.status).toBe(429);
+    expect((await request(app).get("/limited?key=two")).status).toBe(200);
+  });
 });

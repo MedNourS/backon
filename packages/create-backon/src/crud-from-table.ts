@@ -29,8 +29,6 @@ export interface TableCrudSchemas {
   updateBody: ObjectSpec;
   itemResponse: ObjectSpec;
   listResponse: ObjectSpec;
-  /** True when the table includes jsonb columns that aren't represented in schema-spec yet. */
-  jsonbFields: string[];
 }
 
 function columnToFieldSpec(col: ParsedColumn, ctx: "body" | "response", forceOptional = false): FieldSpec | null {
@@ -46,9 +44,14 @@ function columnToFieldSpec(col: ParsedColumn, ctx: "body" | "response", forceOpt
     case "serial":
     case "integer":
       return { name: col.key, kind: "int", ...base() };
-    case "numeric":
     case "real":
       return { name: col.key, kind: "number", ...base() };
+    case "numeric":
+      return col.numericMode === "number"
+        ? { name: col.key, kind: "number", ...base() }
+        : col.numericMode === "bigint"
+          ? null
+          : { name: col.key, kind: "string", ...base() };
     case "boolean":
       return { name: col.key, kind: "boolean", ...base() };
     case "timestamp":
@@ -77,6 +80,18 @@ export function buildCrudSchemasForTable(table: ParsedTable, excludedBodyFields:
   if (!idCol) {
     throw new Error(`Table "${table.identifier}" has no "id" column — CRUD generation requires a single-column id.`);
   }
+  if (!["serial", "integer", "uuid"].includes(idCol.type ?? "")) {
+    throw new Error(
+      `Table "${table.identifier}" has an unsupported id type "${idCol.type ?? "unknown"}"; CRUD generation supports serial, integer, and uuid ids.`
+    );
+  }
+  const unsupportedColumns = table.columns.filter((column) => columnToFieldSpec(column, "response") === null);
+  if (unsupportedColumns.length > 0) {
+    const names = unsupportedColumns.map((column) => `${column.key} (${column.type ?? "unknown type"})`).join(", ");
+    throw new Error(
+      `Table "${table.identifier}" has columns CRUD generation cannot safely represent: ${names}. Add support for these types before generating CRUD.`
+    );
+  }
   const idType: "int" | "uuid" = idCol.type === "uuid" ? "uuid" : "int";
   const params: ObjectSpec = {
     fields: [idType === "uuid" ? { name: "id", kind: "uuid" } : { name: "id", kind: "int", positive: true }],
@@ -88,20 +103,15 @@ export function buildCrudSchemasForTable(table: ParsedTable, excludedBodyFields:
     ],
   };
 
-  const jsonbFields: string[] = [];
   const createFields: FieldSpec[] = [];
   const updateFields: FieldSpec[] = [];
   const responseFields: FieldSpec[] = [];
 
   for (const col of table.columns) {
-    if (col.type === "jsonb") {
-      jsonbFields.push(col.key);
-      continue;
-    }
     const resp = columnToFieldSpec(col, "response", false);
     if (resp) responseFields.push(resp);
 
-    const isAutoId = col.key === "id" && (col.type === "serial" || col.hasDefault || col.isPrimaryKey);
+    const isAutoId = col.key === "id" && (col.type === "serial" || col.hasDefault);
     const isAutoTimestamp = (col.key === "createdAt" || col.key === "updatedAt") && col.hasDefault;
     if (isAutoId || isAutoTimestamp) continue;
     if (excludedBodyFields.includes(col.key)) continue;
@@ -121,7 +131,6 @@ export function buildCrudSchemasForTable(table: ParsedTable, excludedBodyFields:
     updateBody: { fields: updateFields },
     itemResponse: { fields: responseFields },
     listResponse: { fields: responseFields, list: true },
-    jsonbFields,
   };
 }
 
@@ -354,18 +363,26 @@ export async function scaffoldCrudFromTable(
   if (!table) {
     throw new Error(`No table "${rawTableName}" found in ${schemaPath}.`);
   }
+  if (
+    table.identifier === "users" &&
+    (authEnabled || table.columns.some((column) => column.key === "passwordHash"))
+  ) {
+    throw new Error(
+      'CRUD generation is disabled for the auth "users" table because it contains private account data. Add only the specific user endpoints your application needs.'
+    );
+  }
 
-  const ownerColumns = authEnabled ? table.columns.filter((column) => column.references === "users") : [];
+  const userReferenceColumns = authEnabled ? table.columns.filter((column) => column.references === "users") : [];
   if (options.ownerScoped && !authEnabled) {
     throw new Error("Owner-scoped CRUD requires the auth scaffold. Add it from `bun run server-config` → Project.");
   }
-  if (options.ownerScoped && ownerColumns.length === 0) {
+  if (options.ownerScoped && userReferenceColumns.length === 0) {
     throw new Error(`Table "${table.identifier}" has no column referencing users to scope by.`);
   }
   const scopedColumn = options.ownerColumn
-    ? ownerColumns.find((column) => column.key === options.ownerColumn)
-    : ownerColumns.length === 1
-      ? ownerColumns[0]
+    ? userReferenceColumns.find((column) => column.key === options.ownerColumn)
+    : userReferenceColumns.length === 1
+      ? userReferenceColumns[0]
       : undefined;
   if (options.ownerColumn && !scopedColumn) {
     throw new Error(`Column "${options.ownerColumn}" does not reference users in table "${table.identifier}".`);
@@ -373,7 +390,8 @@ export async function scaffoldCrudFromTable(
   if (options.ownerScoped && !scopedColumn) {
     throw new Error(`Table "${table.identifier}" has multiple users columns. Choose one with --owner-column.`);
   }
-  const scopeColumns = scopedColumn ? [scopedColumn] : ownerColumns;
+  const ownerColumns = scopedColumn ? [scopedColumn] : [];
+  const scopeColumns = ownerColumns;
   const schemas = buildCrudSchemasForTable(table, ownerColumns.map((column) => column.key));
   const route = toKebabCase(rawRouteName || table.identifier);
   if (!route) throw new Error("Route name can't be empty.");

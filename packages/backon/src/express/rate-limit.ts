@@ -14,7 +14,7 @@ export interface RateLimitOptions {
    */
   trustProxy?: boolean;
   /** How to derive the bucket key from a request. Defaults to the caller's IP. */
-  keyGenerator?: (req: Request) => string;
+  keyGenerator?: (req: Request) => string | Promise<string>;
 }
 
 const DEFAULT_WINDOW_MS = 60_000;
@@ -31,14 +31,19 @@ export function rateLimit(options: RateLimitOptions = {}) {
   const trustProxy = options.trustProxy ?? false;
   const keyGenerator = options.keyGenerator ?? ((req) => defaultKey(req, trustProxy));
 
-  return function rateLimitMiddleware(req: Request, res: Response, next: NextFunction) {
-    const result = limiter.check(keyGenerator(req));
-    if (!result.allowed) {
-      res.setHeader("Retry-After", String(Math.ceil(result.retryAfterMs / 1000)));
-      next(new AppError(429, "rate_limited", "Too many requests", { retryAfterMs: result.retryAfterMs }));
-      return;
-    }
-    next();
+  return function rateLimitMiddleware(req: Request, res: Response, next: NextFunction): void {
+    void Promise.resolve()
+      .then(() => keyGenerator(req))
+      .then((key) => {
+        const result = limiter.check(key);
+        if (!result.allowed) {
+          res.setHeader("Retry-After", String(Math.ceil(result.retryAfterMs / 1000)));
+          next(new AppError(429, "rate_limited", "Too many requests", { retryAfterMs: result.retryAfterMs }));
+          return;
+        }
+        next();
+      })
+      .catch(next);
   };
 }
 

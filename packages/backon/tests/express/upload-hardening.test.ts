@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import { request as httpRequest } from "node:http";
 import request from "supertest";
 import { createApp, attachErrorHandler } from "../../src/express/create-app";
 import { defineUpload } from "../../src/express/upload";
@@ -49,5 +50,52 @@ describe("express defineUpload hardening", () => {
     const res = await request(app).post("/up").attach("f", Buffer.alloc(5 * 1024), "big.bin");
     expect(res.status).toBe(413);
     expect(res.body.error.code).toBe("payload_too_large");
+  });
+
+  it("rejects a chunked multipart request whose combined files exceed maxBodyBytes", async () => {
+    let handlerRan = false;
+    const app = createApp();
+    app.post("/up", defineUpload({ maxBodyBytes: 250 }, async (c) => ((handlerRan = true), c.json({ ok: true }))));
+    attachErrorHandler(app);
+
+    const boundary = "aggregate-size-check";
+    const part = (field: string, filename: string) =>
+      `--${boundary}\r\nContent-Disposition: form-data; name="${field}"; filename="${filename}"\r\nContent-Type: text/plain\r\n\r\n${"x".repeat(70)}\r\n`;
+    const body = `${part("first", "first.txt")}${part("second", "second.txt")}--${boundary}--\r\n`;
+    const server = app.listen(0);
+    await new Promise<void>((resolve) => server.once("listening", resolve));
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("Express test server did not bind a TCP port");
+
+    try {
+      const response = await new Promise<{ status: number; body: string }>((resolve, reject) => {
+        const outgoing = httpRequest(
+          {
+            host: "127.0.0.1",
+            port: address.port,
+            path: "/up",
+            method: "POST",
+            headers: {
+              "content-type": `multipart/form-data; boundary=${boundary}`,
+              "transfer-encoding": "chunked",
+            },
+          },
+          (incoming) => {
+            let responseBody = "";
+            incoming.setEncoding("utf8");
+            incoming.on("data", (chunk: string) => (responseBody += chunk));
+            incoming.on("end", () => resolve({ status: incoming.statusCode ?? 0, body: responseBody }));
+          }
+        );
+        outgoing.once("error", reject);
+        outgoing.end(body);
+      });
+
+      expect(response.status).toBe(413);
+      expect(JSON.parse(response.body).error.code).toBe("payload_too_large");
+      expect(handlerRan).toBe(false);
+    } finally {
+      await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+    }
   });
 });

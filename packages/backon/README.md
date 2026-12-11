@@ -180,9 +180,8 @@ client connections.
 app.use("/api/*", rateLimit({ trustProxy: true }));
 ```
 
-On Hono, `keyGenerator` can be asynchronous. Clone the request before
-reading its body so the route handler can read it afterward. The Express
-adapter's `keyGenerator` is synchronous.
+On both adapters, `keyGenerator` may be asynchronous. Clone the Hono request
+before reading its body so the route handler can read it afterward.
 
 ```ts
 app.use("/api/*", rateLimit({
@@ -256,9 +255,8 @@ rejected.
 
 On Express, this is built on `multer` with in-memory storage (never written to disk — the handler decides what happens to the data), since Express has no built-in multipart parser the way Hono's `c.req.parseBody()` is. `multer` is an optional peer dependency, only required when `defineUpload` is actually used.
 
-The Hono adapter counts the actual request bytes against `maxBodyBytes`.
-Express rejects a declared `Content-Length` above the limit and uses
-`maxBodyBytes` as its per-file Multer limit when `maxFileSizeBytes` is unset.
+Both adapters enforce `maxBodyBytes` against the whole request, including
+chunked requests without a `Content-Length`, before multipart parsing starts.
 
 ## `generateOpenApiSpec(app)` / `serveApiDocs(app, path, options)`
 

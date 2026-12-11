@@ -255,9 +255,8 @@ Behind a reverse proxy that sets or overwrites client IP headers, set
 rateLimit({ trustProxy: true });
 ```
 
-Hono's `keyGenerator` may be asynchronous. Clone the request before reading
-its body so the route handler can read it afterward. The Express adapter's
-`keyGenerator` is synchronous.
+On both adapters, `keyGenerator` may be asynchronous. Clone the Hono request
+before reading its body so the route handler can read it afterward.
 
 ```ts
 rateLimit({
@@ -365,9 +364,8 @@ in-memory storage — nothing written to disk, since the handler decides what
 happens to the data — because Express has no built-in multipart parser the
 way Hono's `c.req.parseBody()` is. `multer` is an optional peer dependency,
 only required when `defineUpload` is actually used.
-The Hono adapter counts actual request bytes against `maxBodyBytes`.
-Express rejects a declared `Content-Length` above the limit and uses
-`maxBodyBytes` as the per-file Multer limit when `maxFileSizeBytes` is unset.
+Both adapters enforce `maxBodyBytes` against the whole request, including
+chunked requests without a `Content-Length`, before multipart parsing starts.
 
 ### `generateOpenApiSpec(app)` / `serveApiDocs(app, path, options)`
 

@@ -3,7 +3,8 @@ import { dirname, join } from "node:path";
 import { addRoute } from "./add-route";
 import { detectDbStatus } from "./db-status";
 import { detectProject, type DetectedProject } from "./detect";
-import { addColumn, addTable, parseSchemaTables } from "./schema-edit";
+import { parseMountedRoutes, readEndpointsIndex } from "./endpoints-index";
+import { addColumn, addTable, parseSchemaTables, type ParsedTable } from "./schema-edit";
 import { renderSchemaDeclaration } from "./schema-spec";
 
 export type AuthMode = "cookie" | "bearer";
@@ -19,6 +20,37 @@ export interface AuthScaffoldResult {
   tableCreated: boolean;
 }
 
+function validateExistingUsersTable(users: ParsedTable | undefined): void {
+  if (!users) return;
+
+  const id = users.columns.find((column) => column.key === "id");
+  if (!id || !["serial", "integer"].includes(id.type ?? "") || !id.isPrimaryKey) {
+    throw new Error('The existing users table must have an integer or serial primary key named "id" for this auth scaffold.');
+  }
+  const email = users.columns.find((column) => column.key === "email");
+  if (!email || !["varchar", "text"].includes(email.type ?? "") || !email.notNull) {
+    throw new Error(
+      'The existing users table needs a NOT NULL text or varchar "email" column. Add it and backfill existing rows before scaffolding auth.'
+    );
+  }
+  if (!email.isUnique) {
+    throw new Error('The existing users table "email" column must have a unique constraint before scaffolding auth.');
+  }
+  const passwordHash = users.columns.find((column) => column.key === "passwordHash");
+  if (!passwordHash || !["varchar", "text"].includes(passwordHash.type ?? "") || !passwordHash.notNull) {
+    throw new Error(
+      'The existing users table needs a NOT NULL text or varchar "passwordHash" column. Add it and backfill existing rows before scaffolding auth.'
+    );
+  }
+  const name = users.columns.find((column) => column.key === "name");
+  if (name && !["varchar", "text"].includes(name.type ?? "")) {
+    throw new Error('The existing users table "name" column must use text or varchar.');
+  }
+  if (name?.notNull) {
+    throw new Error('The existing users table "name" column must allow null because registration makes name optional.');
+  }
+}
+
 async function fileExists(path: string): Promise<boolean> {
   try {
     await access(path);
@@ -29,35 +61,33 @@ async function fileExists(path: string): Promise<boolean> {
   }
 }
 
-async function ensureEnvVars(root: string, vars: Array<[string, string]>): Promise<string[]> {
-  const touched: string[] = [];
-  for (const filename of [".env.example", ".env"]) {
-    const path = join(root, filename);
-    let contents: string;
-    try {
-      contents = await readFile(path, "utf-8");
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === "ENOENT") {
-        if (filename === ".env") continue;
-        contents = "";
-      } else {
-        throw err;
-      }
-    }
-
-    const toAppend: string[] = [];
-    for (const [key, placeholder] of vars) {
-      if (!new RegExp(`^\\s*${key}\\s*=`, "m").test(contents)) {
-        toAppend.push(`${key}=${placeholder}`);
-      }
-    }
-    if (toAppend.length > 0) {
-      const prefix = contents.length > 0 && !contents.endsWith("\n") ? "\n" : "";
-      await writeFile(path, `${contents}${prefix}${toAppend.join("\n")}\n`);
-      touched.push(path);
-    }
+async function assertAuthRouteAvailable(project: DetectedProject): Promise<void> {
+  const routeDir = join(project.root, "src/endpoints/auth");
+  if (await fileExists(routeDir)) throw new Error("src/endpoints/auth already exists.");
+  const index = await readEndpointsIndex(project.root, project.ext);
+  if (parseMountedRoutes(index.contents).includes("auth")) {
+    throw new Error(`"auth" is already mounted in ${index.path}.`);
   }
-  return touched;
+}
+
+async function ensureEnvVars(root: string, vars: Array<[string, string]>): Promise<string[]> {
+  const path = join(root, ".env.example");
+  let contents: string;
+  try {
+    contents = await readFile(path, "utf-8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    contents = "";
+  }
+
+  const toAppend = vars
+    .filter(([key]) => !new RegExp(`^\\s*${key}\\s*=`, "m").test(contents))
+    .map(([key, placeholder]) => `${key}=${placeholder}`);
+  if (toAppend.length === 0) return [];
+
+  const prefix = contents.length > 0 && !contents.endsWith("\n") ? "\n" : "";
+  await writeFile(path, `${contents}${prefix}${toAppend.join("\n")}\n`);
+  return [path];
 }
 
 export async function previewAuthScaffold(mode: AuthMode, cwd: string = process.cwd()): Promise<string> {
@@ -70,8 +100,9 @@ export async function previewAuthScaffold(mode: AuthMode, cwd: string = process.
   const schemaPath = join(project.root, "src/config", `schema.${project.ext}`);
   const schema = await readFile(schemaPath, "utf-8");
   const users = parseSchemaTables(schema).find((table) => table.identifier === "users");
+  validateExistingUsersTable(users);
   const missingColumns = users
-    ? ["email", "passwordHash", "name"].filter((column) => !users.columns.some((item) => item.key === column))
+    ? ["name"].filter((column) => !users.columns.some((item) => item.key === column))
     : [];
   const schemaChange = !users
     ? "create the users table"
@@ -85,14 +116,6 @@ export async function previewAuthScaffold(mode: AuthMode, cwd: string = process.
     throw err;
   });
   const envExampleNeedsUpdate = envVars.some((name) => !new RegExp(`^\\s*${name}\\s*=`, "m").test(envExample));
-  const envPath = join(project.root, ".env");
-  const envContents = await readFile(envPath, "utf-8").catch((err) => {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-    throw err;
-  });
-  const envNeedsUpdate =
-    envContents !== undefined &&
-    envVars.some((name) => !new RegExp(`^\\s*${name}\\s*=`, "m").test(envContents));
   const paths = [
     `SCHEMA  src/config/schema.${project.ext} — ${schemaChange}`,
     `UPDATE  src/endpoints/index.${project.ext} — mount /auth`,
@@ -102,7 +125,6 @@ export async function previewAuthScaffold(mode: AuthMode, cwd: string = process.
     `CREATE  src/middleware/auth.middleware.${project.ext} — export protect`,
     `${(await fileExists(passwordPath)) ? "KEEP  " : "CREATE"}  src/lib/password.${project.ext} — scrypt helper`,
     `${envExampleNeedsUpdate ? "UPDATE" : "KEEP  "}  .env.example — document authentication secrets`,
-    ...(envNeedsUpdate ? ["UPDATE  .env — add missing secret placeholders"] : []),
   ];
 
   return [
@@ -111,6 +133,7 @@ export async function previewAuthScaffold(mode: AuthMode, cwd: string = process.
     ...paths,
     "",
     `Configure ${envVars.join(" and ")} in .env or your deployment environment.`,
+    "Login and registration are limited to 10 attempts per minute per forwarded client address; deploy behind a proxy that overwrites forwarding headers.",
     "After scaffolding, run: bun run db:generate && bun run db:migrate",
     ...(mode === "cookie"
       ? ["Fronton: use create-fronton --auth with the same-origin /api proxy."]
@@ -218,8 +241,8 @@ function renderAuthController(project: DetectedProject, mode: AuthMode): string 
   const nodeCryptoImport = isExpress && mode === "cookie" ? 'import { createHmac } from "node:crypto";\n' : "";
   const envHelper =
     mode === "cookie"
-      ? `function getJwtSecret() {\n  const s = process.env.JWT_SECRET;\n  if (!s) throw new AppError(500, "missing_env", "JWT_SECRET is not configured");\n  return s;\n}\nfunction getCookieSecret() {\n  const s = process.env.COOKIE_SECRET;\n  if (!s) throw new AppError(500, "missing_env", "COOKIE_SECRET is not configured");\n  return s;\n}`
-      : `function getJwtSecret() {\n  const s = process.env.JWT_SECRET;\n  if (!s) throw new AppError(500, "missing_env", "JWT_SECRET is not configured");\n  return s;\n}`;
+      ? `function getJwtSecret() {\n  const s = process.env.JWT_SECRET;\n  if (!s || s.startsWith("replace-with-")) throw new AppError(500, "missing_env", "JWT_SECRET is not configured with a real secret");\n  return s;\n}\nfunction getCookieSecret() {\n  const s = process.env.COOKIE_SECRET;\n  if (!s || s.startsWith("replace-with-")) throw new AppError(500, "missing_env", "COOKIE_SECRET is not configured with a real secret");\n  return s;\n}`
+      : `function getJwtSecret() {\n  const s = process.env.JWT_SECRET;\n  if (!s || s.startsWith("replace-with-")) throw new AppError(500, "missing_env", "JWT_SECRET is not configured with a real secret");\n  return s;\n}`;
 
   const expressCookieHelpers =
     isExpress && mode === "cookie"
@@ -229,8 +252,8 @@ function renderAuthController(project: DetectedProject, mode: AuthMode): string 
   const setAuthCookie =
     mode === "cookie"
       ? isExpress
-        ? `  c.raw.res.cookie("authToken", signCookieValue(token, getCookieSecret()), {\n    httpOnly: true,\n    sameSite: "lax",\n    secure: process.env.NODE_ENV === "production",\n    path: "/",\n    maxAge: 7 * 24 * 60 * 60 * 1000,\n  });`
-        : `  await setSignedCookie(c, "authToken", token, getCookieSecret(), {\n    httpOnly: true,\n    sameSite: "Lax",\n    secure: process.env.NODE_ENV === "production",\n    path: "/",\n    maxAge: 7 * 24 * 60 * 60,\n  });`
+        ? `  c.raw.res.cookie("authToken", signCookieValue(token, cookieSecret), {\n    httpOnly: true,\n    sameSite: "lax",\n    secure: process.env.NODE_ENV === "production",\n    path: "/",\n    maxAge: 7 * 24 * 60 * 60 * 1000,\n  });`
+        : `  await setSignedCookie(c, "authToken", token, cookieSecret, {\n    httpOnly: true,\n    sameSite: "Lax",\n    secure: process.env.NODE_ENV === "production",\n    path: "/",\n    maxAge: 7 * 24 * 60 * 60,\n  });`
       : "";
 
   const clearAuthCookie =
@@ -242,6 +265,10 @@ function renderAuthController(project: DetectedProject, mode: AuthMode): string 
 
   const payloadExpr = mode === "bearer" ? "{ user, token }" : "{ user }";
   const authRead = project.language === "typescript" ? '(c.get("auth") as { sub?: string } | undefined)?.sub' : 'c.get("auth")?.sub';
+  const validateSecrets = [
+    "    const jwtSecret = getJwtSecret();",
+    ...(mode === "cookie" ? ["    const cookieSecret = getCookieSecret();"] : []),
+  ];
 
   return [
     `${nodeCryptoImport}import { z } from "zod";`,
@@ -256,8 +283,9 @@ function renderAuthController(project: DetectedProject, mode: AuthMode): string 
     "export const register = defineRoute(",
     "  { body: registerBodySchema, response: registerResponseSchema, responseStatus: 201 },",
     "  async (c, { body }) => {",
+    ...validateSecrets,
     "    const user = await service.register(body);",
-    "    const token = await signJwt({ sub: String(user.id), email: user.email }, { secret: getJwtSecret() });",
+    "    const token = await signJwt({ sub: String(user.id), email: user.email }, { secret: jwtSecret });",
     ...(setAuthCookie ? [setAuthCookie] : []),
     `    return c.json(${payloadExpr}, 201);`,
     "  }",
@@ -268,8 +296,9 @@ function renderAuthController(project: DetectedProject, mode: AuthMode): string 
     "export const login = defineRoute(",
     "  { body: loginBodySchema, response: loginResponseSchema },",
     "  async (c, { body }) => {",
+    ...validateSecrets,
     "    const user = await service.login(body);",
-    "    const token = await signJwt({ sub: String(user.id), email: user.email }, { secret: getJwtSecret() });",
+    "    const token = await signJwt({ sub: String(user.id), email: user.email }, { secret: jwtSecret });",
     ...(setAuthCookie ? [setAuthCookie] : []),
     `    return c.json(${payloadExpr});`,
     "  }",
@@ -297,9 +326,10 @@ function renderAuthRoutes(project: DetectedProject, mode: AuthMode): string {
   const isExpress = project.framework === "express";
   const backonImport = isExpress ? "@mednours/backon/express" : "@mednours/backon";
 
-  const loginRateLimit = isExpress
-    ? `const loginLimiter = rateLimit({\n  windowMs: 60_000,\n  max: 10,\n  keyGenerator: (req) => {\n    const email = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";\n    return email || req.ip || "unknown";\n  },\n});`
-    : `const loginLimiter = rateLimit({\n  windowMs: 60_000,\n  max: 10,\n  keyGenerator: async (c) => {\n    const body = (await c.req.raw.clone().json().catch(() => ({}))) as { email?: unknown };\n    const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";\n    return email || "unknown";\n  },\n});`;
+  const rateLimits = [
+    `const loginLimiter = rateLimit({ windowMs: 60_000, max: 10, trustProxy: true });`,
+    `const registerLimiter = rateLimit({ windowMs: 60_000, max: 10, trustProxy: true });`,
+  ];
 
   if (isExpress) {
     return [
@@ -309,9 +339,9 @@ function renderAuthRoutes(project: DetectedProject, mode: AuthMode): string {
       "",
       "export const authRoutes = Router();",
       "",
-      loginRateLimit,
+      ...rateLimits,
       "",
-      'authRoutes.post("/register", controller.register);',
+      'authRoutes.post("/register", registerLimiter, controller.register);',
       'authRoutes.post("/login", loginLimiter, controller.login);',
       'authRoutes.post("/logout", controller.logout);',
       'authRoutes.get("/me", protect, controller.me);',
@@ -329,9 +359,9 @@ function renderAuthRoutes(project: DetectedProject, mode: AuthMode): string {
     "",
     `export const authRoutes = ${honoType};`,
     "",
-    loginRateLimit,
+    ...rateLimits,
     "",
-    'authRoutes.post("/register", controller.register);',
+    'authRoutes.post("/register", registerLimiter, controller.register);',
     'authRoutes.post("/login", loginLimiter, controller.login);',
     'authRoutes.post("/logout", controller.logout);',
     'authRoutes.get("/me", protect, controller.me);',
@@ -343,12 +373,47 @@ function renderAuthMiddleware(project: DetectedProject, mode: AuthMode): string 
   const backonImport = project.framework === "express" ? "@mednours/backon/express" : "@mednours/backon";
   const options =
     mode === "cookie"
-      ? `{\n  secret: process.env.JWT_SECRET ?? "",\n  cookieName: "authToken",\n  cookieSecret: process.env.COOKIE_SECRET ?? "",\n}`
-      : `{ secret: process.env.JWT_SECRET ?? "" }`;
+      ? `{\n  secret,\n  cookieName: "authToken",\n  cookieSecret,\n}`
+      : `{ secret }`;
+  const authImports = "AppError, requireAuth";
+  const validation =
+    mode === "cookie"
+      ? `  const cookieSecret = process.env.COOKIE_SECRET;\n  if (!cookieSecret || cookieSecret.startsWith("replace-with-")) {\n    ${project.framework === "express" ? 'next(new AppError(500, "missing_env", "COOKIE_SECRET is not configured with a real secret"));' : 'throw new AppError(500, "missing_env", "COOKIE_SECRET is not configured with a real secret");'}\n    return;\n  }\n`
+      : "";
 
-  return `import { requireAuth } from "${backonImport}";
+  if (project.framework === "express") {
+    return `import { ${authImports} } from "${backonImport}";
 
-export const protect = requireAuth(${options});
+export ${
+      project.language === "typescript"
+        ? "const protect: ReturnType<typeof requireAuth> = async (req, res, next) => {"
+        : "async function protect(req, res, next) {"
+    }
+  const secret = process.env.JWT_SECRET;
+  if (!secret || secret.startsWith("replace-with-")) {
+    next(new AppError(500, "missing_env", "JWT_SECRET is not configured with a real secret"));
+    return;
+  }
+${validation}  return requireAuth(${options})(req, res, next);
+}
+${project.language === "typescript" ? "" : "export { protect };"}
+`;
+  }
+
+  return `import { ${authImports} } from "${backonImport}";
+
+export ${
+    project.language === "typescript"
+      ? "const protect: ReturnType<typeof requireAuth> = async (c, next) => {"
+      : "async function protect(c, next) {"
+  }
+  const secret = process.env.JWT_SECRET;
+  if (!secret || secret.startsWith("replace-with-")) {
+    throw new AppError(500, "missing_env", "JWT_SECRET is not configured with a real secret");
+  }
+${validation}  return requireAuth(${options})(c, next);
+}
+${project.language === "typescript" ? "" : "export { protect };"}
 `;
 }
 
@@ -427,6 +492,8 @@ export async function scaffoldAuth(
   const schemaContents = await readFile(schemaPath, "utf-8");
   const tables = parseSchemaTables(schemaContents);
   const existingUsers = tables.find((t) => t.identifier === "users");
+  validateExistingUsersTable(existingUsers);
+  await assertAuthRouteAvailable(project);
 
   let tableCreated = false;
   if (!existingUsers) {
@@ -445,20 +512,6 @@ export async function scaffoldAuth(
     );
     tableCreated = true;
   } else {
-    if (!existingUsers.columns.some((c) => c.key === "email")) {
-      await addColumn(
-        "users",
-        { name: "email", type: "varchar", varcharLength: 255, notNull: true, unique: true, defaultExpr: "" },
-        project.root
-      );
-    }
-    if (!existingUsers.columns.some((c) => c.key === "passwordHash")) {
-      await addColumn(
-        "users",
-        { name: "passwordHash", type: "text", notNull: true, unique: false, defaultExpr: "" },
-        project.root
-      );
-    }
     if (!existingUsers.columns.some((c) => c.key === "name")) {
       await addColumn(
         "users",
