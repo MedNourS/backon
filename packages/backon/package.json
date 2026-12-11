@@ -1,6 +1,6 @@
 {
   "name": "@mednours/backon",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "type": "module",
   "description": "Opinionated backend framework wrapper, Bun-first but Node-compatible. Wraps Hono (default) or Express (via @mednours/backon/express) with the same baked-in security, logging, and validation defaults.",
   "license": "MIT",

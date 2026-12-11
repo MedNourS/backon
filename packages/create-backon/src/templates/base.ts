@@ -2,6 +2,17 @@ import type { Answers, DeployTarget, Framework, Language } from "../prompts";
 import { camelCase } from "./route";
 import { dbDependencies, dbDevDependencies, dbEnvVars, dbHasSchemaSupport, dbReadmeNote, dbTypeOnlyDevDependencies } from "./db";
 
+/**
+ * The backon version a scaffolded project depends on. Not "latest": the
+ * generated code uses features only newer versions have (response schemas,
+ * async rate-limit keys, ...), and "latest" resolves to whatever is on npm,
+ * which may be older than these templates. A project then fails to build on a
+ * type error nobody can trace back to a version. Pinned, a missing version
+ * fails at install with a message that says so. Raise this when the templates
+ * start using something new; a test keeps it in step with the backon package.
+ */
+export const BACKON_VERSION_RANGE = "^0.10.0";
+
 // renderIndexTs/renderAppTs/renderEndpointsIndex are intentionally NOT
 // language-aware: none of them contain TypeScript-only syntax (no type
 // annotations, no `import type`, no generics), so the exact same content is
@@ -548,7 +559,7 @@ export function renderPackageJson(
   const dependencies: Record<string, string> =
     framework === "express"
       ? {
-          "@mednours/backon": "latest",
+          "@mednours/backon": BACKON_VERSION_RANGE,
           express: "^5.3.0",
           cors: "^2.8.5",
           helmet: "^8.0.0",
@@ -557,7 +568,7 @@ export function renderPackageJson(
           ...dbDependencies(db),
         }
       : {
-          "@mednours/backon": "latest",
+          "@mednours/backon": BACKON_VERSION_RANGE,
           hono: "^4.13.23",
           zod: "^4.6.7",
           ...dbDependencies(db),
