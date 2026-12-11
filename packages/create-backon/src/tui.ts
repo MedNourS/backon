@@ -1,7 +1,7 @@
 import { emitKeypressEvents, type Key } from "node:readline";
 import type { EndpointSummary } from "./route-methods";
 import type { ParsedTable } from "./schema-edit";
-import type { DoctorIssue } from "./doctor";
+import type { AuthScaffoldStatus, DoctorIssue } from "./doctor";
 import type { DbStatus } from "./db-status";
 
 export type TuiTab = "endpoints" | "tables" | "doctor" | "project";
@@ -12,7 +12,7 @@ export interface TuiSnapshot {
   language: string;
   dbStatus: DbStatus;
   schemaCapable: boolean;
-  authEnabled: boolean;
+  authStatus: AuthScaffoldStatus;
   endpoints: EndpointSummary[];
   tables: ParsedTable[];
   issues: DoctorIssue[];
@@ -377,6 +377,7 @@ export function renderTuiFrame(
       }
     }
   } else {
+    const authIssues = snapshot.issues.filter((issue) => issue.kind.startsWith("auth-"));
     leftLines.push(`${ANSI_CYAN}Project settings${ANSI_RESET}`);
     rightLines.push(
       `${ANSI_BOLD}Project${ANSI_RESET}`,
@@ -384,14 +385,42 @@ export function renderTuiFrame(
       `Framework: ${snapshot.framework}`,
       `Language: ${snapshot.language}`,
       `Database: ${snapshot.dbStatus.summary}`,
-      `Auth: ${snapshot.authEnabled ? "configured" : "not configured"}`,
-      "",
-      snapshot.authEnabled
-        ? "Auth is already scaffolded. Use the endpoints and tables tabs to wire routes and data."
-        : "Press [a] to add cookie or bearer authentication.",
-      "",
-      "Link Vercel and deploy with the Vercel CLI."
+      `Auth: ${
+        !snapshot.authStatus.detected
+          ? "not configured"
+          : snapshot.authStatus.complete
+            ? `ready (${snapshot.authStatus.mode})`
+            : `needs attention (${snapshot.authStatus.mode})`
+      }`
     );
+    if (!snapshot.schemaCapable && !snapshot.authStatus.detected) {
+      rightLines.push("", "Auth scaffolding requires Neon or Postgres.", `Current database: ${snapshot.dbStatus.driver}.`);
+    } else if (!snapshot.authStatus.detected) {
+      rightLines.push(
+        "",
+        "Press [a] to preview and add cookie or bearer auth.",
+        "This creates /auth routes and a users table.",
+        "Afterward run db:generate, then db:migrate."
+      );
+    } else {
+      rightLines.push(
+        `Required env: ${snapshot.authStatus.requiredEnv.join(", ") || "check the generated scaffold"}`,
+        "Set secrets in .env or your deployment environment."
+      );
+      if (snapshot.schemaCapable) {
+        rightLines.push("Database: bun run db:generate && bun run db:migrate");
+      } else {
+        rightLines.push(`Current database (${snapshot.dbStatus.driver}) does not support schema migration commands.`);
+      }
+      rightLines.push(
+        snapshot.authStatus.mode === "cookie"
+          ? "Fronton: create-fronton --auth uses this cookie flow."
+          : "Fronton --auth expects cookies; choose cookie mode to pair them."
+      );
+      for (const issue of authIssues.slice(0, 3)) rightLines.push(`! ${issue.detail}`);
+      if (authIssues.length > 3) rightLines.push(`...and ${authIssues.length - 3} more auth issue(s); see Doctor.`);
+    }
+    rightLines.push("", "Link Vercel and deploy with the Vercel CLI.");
   }
 
   const bodyRows = Math.max(6, rows - 6);
@@ -409,7 +438,11 @@ export function renderTuiFrame(
         ? "[a] Add table  [m] Junction (M:N)  [c] Add column  [g] CRUD route  [d] Rm table"
         : state.tab === "doctor"
           ? "[g] Generate client  [o] Generate docs  [r] Re-run doctor"
-          : "[a] Add auth scaffold";
+          : !snapshot.schemaCapable && !snapshot.authStatus.detected
+            ? "Auth scaffold requires Neon or Postgres"
+            : !snapshot.authStatus.detected
+              ? "[a] Add auth scaffold"
+              : "Auth details above  ·  Doctor checks scaffold completeness";
 
   const statusLine = state.statusMessage
     ? `${ANSI_CYAN}${state.statusMessage}${ANSI_RESET}`
@@ -699,7 +732,9 @@ export async function runServerConfigTui(
           else if (str === "o") await runAction(() => actions.generateDocs());
           return;
         } else if (state.tab === "project") {
-          if (str === "a" && !snapshot.authEnabled) await runAction((ui) => actions.addAuth(ui));
+          if (str === "a" && !snapshot.authStatus.detected && snapshot.schemaCapable) {
+            await runAction((ui) => actions.addAuth(ui));
+          }
           return;
         }
 

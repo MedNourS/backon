@@ -19,6 +19,16 @@ export interface AuthScaffoldResult {
   tableCreated: boolean;
 }
 
+async function fileExists(path: string): Promise<boolean> {
+  try {
+    await access(path);
+    return true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw err;
+  }
+}
+
 async function ensureEnvVars(root: string, vars: Array<[string, string]>): Promise<string[]> {
   const touched: string[] = [];
   for (const filename of [".env.example", ".env"]) {
@@ -48,6 +58,64 @@ async function ensureEnvVars(root: string, vars: Array<[string, string]>): Promi
     }
   }
   return touched;
+}
+
+export async function previewAuthScaffold(mode: AuthMode, cwd: string = process.cwd()): Promise<string> {
+  const status = await detectDbStatus(cwd);
+  if (status.driver !== "neon" && status.driver !== "postgres") {
+    throw new Error(`Auth scaffolding requires a "neon" or "postgres" db driver (current: "${status.driver}").`);
+  }
+
+  const project = await detectProject(cwd);
+  const schemaPath = join(project.root, "src/config", `schema.${project.ext}`);
+  const schema = await readFile(schemaPath, "utf-8");
+  const users = parseSchemaTables(schema).find((table) => table.identifier === "users");
+  const missingColumns = users
+    ? ["email", "passwordHash", "name"].filter((column) => !users.columns.some((item) => item.key === column))
+    : [];
+  const schemaChange = !users
+    ? "create the users table"
+    : missingColumns.length > 0
+      ? `add missing users columns: ${missingColumns.join(", ")}`
+      : "reuse the existing users table";
+  const passwordPath = join(project.root, "src/lib", `password.${project.ext}`);
+  const envVars = mode === "cookie" ? ["JWT_SECRET", "COOKIE_SECRET"] : ["JWT_SECRET"];
+  const envExample = await readFile(join(project.root, ".env.example"), "utf-8").catch((err) => {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return "";
+    throw err;
+  });
+  const envExampleNeedsUpdate = envVars.some((name) => !new RegExp(`^\\s*${name}\\s*=`, "m").test(envExample));
+  const envPath = join(project.root, ".env");
+  const envContents = await readFile(envPath, "utf-8").catch((err) => {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw err;
+  });
+  const envNeedsUpdate =
+    envContents !== undefined &&
+    envVars.some((name) => !new RegExp(`^\\s*${name}\\s*=`, "m").test(envContents));
+  const paths = [
+    `SCHEMA  src/config/schema.${project.ext} — ${schemaChange}`,
+    `UPDATE  src/endpoints/index.${project.ext} — mount /auth`,
+    `CREATE  src/endpoints/auth/auth.controller.${project.ext}`,
+    `CREATE  src/endpoints/auth/auth.routes.${project.ext}`,
+    `CREATE  src/endpoints/auth/auth.services.${project.ext}`,
+    `CREATE  src/middleware/auth.middleware.${project.ext} — export protect`,
+    `${(await fileExists(passwordPath)) ? "KEEP  " : "CREATE"}  src/lib/password.${project.ext} — scrypt helper`,
+    `${envExampleNeedsUpdate ? "UPDATE" : "KEEP  "}  .env.example — document authentication secrets`,
+    ...(envNeedsUpdate ? ["UPDATE  .env — add missing secret placeholders"] : []),
+  ];
+
+  return [
+    `Preview: ${mode} authentication`,
+    "",
+    ...paths,
+    "",
+    `Configure ${envVars.join(" and ")} in .env or your deployment environment.`,
+    "After scaffolding, run: bun run db:generate && bun run db:migrate",
+    ...(mode === "cookie"
+      ? ["Fronton: use create-fronton --auth with the same-origin /api proxy."]
+      : ["Fronton --auth uses cookies; choose cookie mode for the generated browser auth flow."]),
+  ].join("\n");
 }
 
 function renderPasswordHelper(language: "typescript" | "javascript"): string {
@@ -388,6 +456,13 @@ export async function scaffoldAuth(
       await addColumn(
         "users",
         { name: "passwordHash", type: "text", notNull: true, unique: false, defaultExpr: "" },
+        project.root
+      );
+    }
+    if (!existingUsers.columns.some((c) => c.key === "name")) {
+      await addColumn(
+        "users",
+        { name: "name", type: "varchar", varcharLength: 120, notNull: false, unique: false, defaultExpr: "" },
         project.root
       );
     }

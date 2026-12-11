@@ -35,7 +35,7 @@ const snapshot: TuiSnapshot = {
   language: "TypeScript",
   dbStatus: { driver: "neon", envFileExists: true, ready: true, summary: "Neon" },
   schemaCapable: true,
-  authEnabled: false,
+  authStatus: { detected: false, complete: false, mode: null, requiredEnv: [] },
   endpoints: [{ route: "users", methods: [] }],
   tables: [],
   issues: [],

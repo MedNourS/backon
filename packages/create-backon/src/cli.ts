@@ -23,7 +23,7 @@ import { detectDbStatus } from "./db-status";
 import { detectProject } from "./detect";
 import { addCrudMethods } from "./crud-scaffold";
 import { scaffoldCrudFromTable } from "./crud-from-table";
-import { scaffoldAuth, type AuthMode } from "./auth-scaffold";
+import { previewAuthScaffold, scaffoldAuth, type AuthMode } from "./auth-scaffold";
 import { toKebabCase } from "./prompts";
 import {
   detectMethodValidation,
@@ -1283,29 +1283,32 @@ async function serverConfigCrudFromTable(
   return `Generated Drizzle CRUD /${res.route} from table "${res.table}"`;
 }
 
-async function hasAuthScaffoldForTui(root: string): Promise<boolean> {
-  try {
-    await access(join(root, "src/endpoints/auth"));
-    return true;
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") return false;
-    throw err;
-  }
-}
-
 async function serverConfigAddAuth(ui: TuiPromptUI): Promise<string> {
   const project = await detectProject();
-  if (await hasAuthScaffoldForTui(project.root)) return "Auth is already scaffolded.";
+  if ((await runDoctor(project.root)).authStatus.detected) {
+    return "An auth scaffold already exists. Review its status in the Project and Doctor tabs.";
+  }
 
   const mode = await ui.select<AuthMode>({
     message: "Authentication mode",
     options: [
-      { value: "cookie", label: "Cookie", hint: "httpOnly signed cookie; recommended for browser apps" },
-      { value: "bearer", label: "Bearer token", hint: "return a JWT for API clients" },
+      {
+        value: "cookie",
+        label: "Cookie",
+        hint: "httpOnly signed cookie; recommended for browser apps",
+      },
+      {
+        value: "bearer",
+        label: "Bearer token",
+        hint: "return a JWT for API clients",
+      },
     ],
     initialValue: "cookie",
   });
   if (ui.isCancel(mode)) return "Cancelled.";
+  const preview = await previewAuthScaffold(mode, project.root);
+  const confirmed = await ui.confirm({ message: preview, initialValue: true });
+  if (ui.isCancel(confirmed) || !confirmed) return "Cancelled; no auth files were changed.";
   const result = await scaffoldAuth({ mode }, project.root);
   return `Added ${result.mode} auth scaffold${result.tableCreated ? " and users table" : ""}.`;
 }
@@ -1328,7 +1331,7 @@ async function runServerConfig(): Promise<void> {
           language: project.ext === "ts" ? "TypeScript" : "JavaScript",
           dbStatus,
           schemaCapable,
-          authEnabled: await hasAuthScaffoldForTui(project.root),
+          authStatus: doctor.authStatus,
           endpoints,
           tables,
           issues: doctor.issues,

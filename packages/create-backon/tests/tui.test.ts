@@ -7,7 +7,7 @@ const SNAPSHOT: TuiSnapshot = {
   language: "TypeScript",
   dbStatus: { driver: "neon", envFileExists: true, ready: true, summary: "Neon (drizzle-orm/neon-http)" },
   schemaCapable: true,
-  authEnabled: false,
+  authStatus: { detected: false, complete: false, mode: null, requiredEnv: [] },
   endpoints: [
     {
       route: "users",
@@ -50,7 +50,40 @@ describe("server-config TUI", () => {
 
     const projectFrame = renderTuiFrame(SNAPSHOT, { tab: "project", selectedIndex: 0 }, 100, 24);
     expect(projectFrame).toContain("Auth: not configured");
+    expect(projectFrame).toContain("preview and add cookie or bearer auth");
     expect(projectFrame).toContain("Vercel CLI");
+  });
+
+  it("shows auth readiness, required secrets, migration steps, and incomplete checks", () => {
+    const snapshot: TuiSnapshot = {
+      ...SNAPSHOT,
+      authStatus: { detected: true, complete: false, mode: "cookie", requiredEnv: ["JWT_SECRET", "COOKIE_SECRET"] },
+      issues: [
+        {
+          kind: "auth-env",
+          route: "auth",
+          detail: "COOKIE_SECRET is unset or still a scaffold placeholder in .env.",
+        },
+      ],
+    };
+
+    const frame = renderTuiFrame(snapshot, { tab: "project", selectedIndex: 0 }, 120, 26);
+    expect(frame).toContain("Auth: needs attention (cookie)");
+    expect(frame).toContain("JWT_SECRET, COOKIE_SECRET");
+    expect(frame).toContain("bun run db:generate && bun run db:migrate");
+    expect(frame).toContain("COOKIE_SECRET is unset");
+  });
+
+  it("explains when auth cannot be scaffolded for the current database", () => {
+    const snapshot: TuiSnapshot = {
+      ...SNAPSHOT,
+      schemaCapable: false,
+      dbStatus: { driver: "sqlite", envFileExists: true, ready: true, summary: "SQLite" },
+    };
+    const frame = renderTuiFrame(snapshot, { tab: "project", selectedIndex: 0 }, 100, 24);
+
+    expect(frame).toContain("Auth scaffolding requires Neon or Postgres.");
+    expect(frame).toContain("Current database: sqlite.");
   });
 
   it("clamps selection and cycles tabs cleanly", () => {
